@@ -1235,25 +1235,51 @@ func Applied(ctx context.Context, db *sql.DB, component string, version int) (bo
 
 var missingIndexError = regexp.MustCompile(`no such index: "?([A-Za-z_][A-Za-z_0-9]*)`)
 
-// withoutPendingHint removes an INDEXED BY that names an index the running
-// upgrade has not built yet. The hint only chooses a plan, so the statement
-// returns the same rows without it. Any other missing index stays an error.
-func (g *writeGate) withoutPendingHint(query string, err error) (string, bool) {
+// NotIndexed, as an index fallback, reads the table through its primary key.
+const NotIndexed = "-"
+
+var indexFallbacks sync.Map // index name -> fallback
+
+// RegisterIndexFallback names the index that serves index's role in the
+// schema before it: while an online upgrade has not built index yet, a
+// statement pinned to it is pinned to fallback instead (NotIndexed reads the
+// primary key). Without a fallback the pin is dropped, and SQLite plans the
+// statement on statistics alone.
+func RegisterIndexFallback(index, fallback string) {
+	indexFallbacks.Store(index, fallback)
+}
+
+// withoutPendingHint rewrites an INDEXED BY that names an index the running
+// upgrade has not built yet. pinned names the registered fallback instead
+// (empty when there is none); stripped has no pin at all. Either hint only
+// chooses a plan, so the statement returns the same rows. Any other missing
+// index stays an error.
+func (g *writeGate) withoutPendingHint(query string, err error) (pinned, stripped string, ok bool) {
 	if g == nil || err == nil {
-		return "", false
+		return "", "", false
 	}
 	p := g.online.Load()
 	if p == nil {
-		return "", false
+		return "", "", false
 	}
 	match := missingIndexError.FindStringSubmatch(err.Error())
 	if match == nil || !p.buildsIndex(match[1]) {
-		return "", false
+		return "", "", false
 	}
 	hint, compileErr := regexp.Compile(`(?i)\s+INDEXED\s+BY\s+"?` + regexp.QuoteMeta(match[1]) + `"?([^A-Za-z_0-9"]|$)`)
 	if compileErr != nil {
-		return "", false
+		return "", "", false
 	}
-	stripped := hint.ReplaceAllString(query, " $1")
-	return stripped, stripped != query
+	stripped = hint.ReplaceAllString(query, " $1")
+	if stripped == query {
+		return "", "", false
+	}
+	if fallback, found := indexFallbacks.Load(match[1]); found {
+		replacement := " INDEXED BY " + fallback.(string) + "$1"
+		if fallback == NotIndexed {
+			replacement = " NOT INDEXED$1"
+		}
+		pinned = hint.ReplaceAllString(query, replacement)
+	}
+	return pinned, stripped, true
 }
