@@ -21,6 +21,54 @@ type childCols struct{ rating, rank, collection, key string }
 
 var episodeVisibilityCols = childCols{rating: "e.content_rating", rank: "e.content_rating_rank", collection: "e.collection_name", key: "e.key"}
 
+// histogramCountable reports whether a rating histogram sum, corrected by
+// the owner-tagged episodes (labelTaggedEpisodeCorrection), counts the
+// episodes childVisibilityConds admits. The histogram keeps each
+// episode's collection name; only an owner tag on the episode itself is
+// beyond it, and those episodes are few.
+func (c *Catalog) histogramCountable(p *core.Filter) bool {
+	if p == nil {
+		return true
+	}
+	labels := *p
+	labels.IncludeCollectionNames, labels.ExcludeCollectionNames = nil, nil
+	return c.histogramVisible(&labels)
+}
+
+// labelTaggedEpisodeCorrection is the difference, over the episodes the
+// owner tagged with one of the share filter's labels, between the full
+// episode predicate and the histogram's (which sees only the series' tags).
+// where admits the series t; member restricts e to the histogram's rows.
+func (c *Catalog) labelTaggedEpisodeCorrection(p *core.Filter, where string, whereArgs []any) (string, []any) {
+	if p == nil || len(p.IncludeCollectionNames)+len(p.ExcludeCollectionNames) == 0 {
+		return "", nil
+	}
+	var labels []any
+	seen := map[string]bool{}
+	for _, label := range append(append([]string(nil), p.IncludeCollectionNames...), p.ExcludeCollectionNames...) {
+		folded := strings.ToLower(strings.TrimSpace(label))
+		if !seen[folded] {
+			seen[folded] = true
+			labels = append(labels, folded)
+		}
+	}
+	full, fullArgs := c.childVisibilityCondsOn(p, episodeVisibilityCols)
+	hist, histArgs := c.childVisibilityCondsOn(p, childCols{rating: "e.content_rating", rank: "e.content_rating_rank", collection: "e.collection_name"})
+	fullSQL, histSQL := "1=1", "1=1"
+	if len(full) > 0 {
+		fullSQL = strings.Join(full, " AND ")
+	}
+	if len(hist) > 0 {
+		histSQL = strings.Join(hist, " AND ")
+	}
+	tagged := "SELECT DISTINCT ot.key FROM catalog_owner_tags ot WHERE ot.tag IN (?" + strings.Repeat(",?", len(labels)-1) + ")"
+	query := `SELECT COALESCE(SUM(CASE WHEN ` + fullSQL + ` THEN 1 ELSE 0 END - CASE WHEN ` + histSQL + ` THEN 1 ELSE 0 END),0)
+	FROM (` + tagged + `) k CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t
+	WHERE e.key=k.key AND ` + episodeRatingsMember("e") + ` AND t.key=e.show_key AND ` + where
+	args := append(append(append(append([]any{}, fullArgs...), histArgs...), labels...), whereArgs...)
+	return query, args
+}
+
 // histogramVisible reports whether childVisibilityConds needs only the
 // facts a rating histogram row keeps.
 func (c *Catalog) histogramVisible(p *core.Filter) bool {

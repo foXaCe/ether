@@ -80,7 +80,7 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	if f.EpisodeShowKey != 0 {
 		show.IncludeKeys = []core.RatingKey{f.EpisodeShowKey}
 	}
-	if !c.histogramVisible(f.ChildVisibility) {
+	if !c.histogramCountable(f.ChildVisibility) {
 		return 0, false, nil
 	}
 	// The restriction's episode conditions, re-checked on the few episodes
@@ -135,6 +135,14 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 		}
 	}
 	query := "SELECT (" + known + ")"
+	if len(vis) > 0 {
+		// The histogram reads each episode's own collection name, not an
+		// owner tag on the episode: correct the few tagged episodes.
+		if correction, args := c.labelTaggedEpisodeCorrection(f.ChildVisibility, where, args); correction != "" {
+			query += " + (" + correction + ")"
+			bind = append(bind, args...)
+		}
+	}
 	subtract := func(sql string, args ...any) {
 		query += " - (" + sql + ")"
 		bind = append(bind, args...)

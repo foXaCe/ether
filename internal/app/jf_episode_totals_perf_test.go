@@ -137,6 +137,7 @@ func measureEpisodeTotals(t *testing.T, dir, name string, scale perfharness.Scal
 		var played int
 		_ = a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM state_watch WHERE user_id=? AND view_count>0 AND rating_key>=? AND rating_key<?`, viewer.ID, core.EpisodeKey(0, 0, 0), core.EpisodeKey(1<<30, 0, 0)).Scan(&played)
 		t.Logf("%s viewer %d: %d played episode rows", name, viewer.ID, played)
+		pluginView, _ := ids.GUID(ids.View, 100)
 		base := "/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true"
 		for _, path := range []string{
 			base + "&Limit=1",
@@ -144,6 +145,8 @@ func measureEpisodeTotals(t *testing.T, dir, name string, scale perfharness.Scal
 			base + "&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=25",
 			base + "&Filters=IsPlayed&Limit=25&StartIndex=25",
 			"/Items/Counts?UserId=" + uid,
+			"/Users/" + uid + "/Items?ParentId=" + pluginView + "&Recursive=true&Limit=1",
+			"/Users/" + uid + "/Items?ParentId=" + pluginView + "&Recursive=true&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=25",
 		} {
 			for pass := range 2 {
 				measured, stats := store.WithQueryStats(reqmemo.With(ctx))
@@ -166,6 +169,9 @@ func measureEpisodeTotals(t *testing.T, dir, name string, scale perfharness.Scal
 				if pass == 0 {
 					for _, st := range stats.Statements() {
 						t.Logf("    %dx %d rows %s %s %s", st.Count, st.Rows, st.Time.Round(time.Microsecond), st.Site, oneLine(st.SQL, 200))
+						if os.Getenv("ETHER_1427_SQL") != "" && st.Time > 50*time.Millisecond {
+							t.Logf("FULLSQL %s", st.SQL)
+						}
 					}
 				}
 			}

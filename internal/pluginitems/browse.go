@@ -233,6 +233,9 @@ type browseQueryPlan struct {
 	baseArgs         []any
 	viewerID         int64
 	empty            bool
+	// viewerDriven: the driver is the viewer's own played rows, so the
+	// count reads that history rather than the library.
+	viewerDriven bool
 }
 
 func (p browseQueryPlan) pageSQLAndArgs(isPG bool, cols, pageWhere string, pageArgs []any, orderBy string, limitPlusOne int, offsets ...int) (string, []any) {
@@ -693,6 +696,20 @@ func (s *Service) buildBrowsePlan(
 		}
 	}
 
+	var playedDriver *browseDriver
+	if driver == nil && q.Watched != nil && *q.Watched && viewerID > 0 && q.CollectionID == 0 && q.MemberRefs == nil && !q.seek {
+		// A played listing starts from the viewer's played rows in the plugin
+		// key range, so its page and count follow the viewer's history, not
+		// the library. The played predicate itself stays in the base filter.
+		driver = &browseDriver{
+			cteSQL: fmt.Sprintf("SELECT (SELECT p.item_ref FROM plugin_items p WHERE p.seq = candidates.seq) AS item_ref FROM "+
+				"(SELECT w.rating_key - %d AS seq FROM state_watch w WHERE w.user_id = ? AND w.view_count > 0 AND w.rating_key > %d AND w.rating_key < %d) AS candidates",
+				core.PluginKeyOffset, core.PluginKeyOffset, core.PluginKeyOffset+core.PluginKeyMaxSeq),
+			cteArgs: []any{viewerID},
+		}
+		playedDriver = driver
+	}
+
 	if q.MemberRefs != nil {
 		if len(q.MemberRefs) == 0 {
 			return browseQueryPlan{empty: true}, nil
@@ -902,6 +919,7 @@ func (s *Service) buildBrowsePlan(
 		keyIndex:         keyIndex,
 		projectedCount:   (q.ProjectedVisibility != "" || !q.ProjectedReleaseOldest.IsZero()) && (!driveFromFields || q.seek),
 		driver:           driver,
+		viewerDriven:     driver != nil && driver == playedDriver,
 		collectionDriver: collectionDriver,
 		shelfAdmission:   admission,
 		shelfDigital:     shelfDigital,
@@ -1680,6 +1698,12 @@ func (s *Service) browseTallyProbe(ctx context.Context, q BrowseQuery, parentRef
 		}
 	}
 	singleLevel := libTotal > 0 && levelTotal == libTotal && (!defaultedRoot || len(kindRec.Decl.Levels) == 1)
+	if !anyLevel && levelTotal == 0 {
+		// The maintained level counts hold none of the requested levels
+		// (a library without episodes asked for episodes). Every filter
+		// only narrows that, so skip the page and count reads (#1427).
+		return browseTallyInfo{knownEmpty: true, totalExact: true, total: 0, libTotal: libTotal}, nil
+	}
 
 	active, hasDisjunction := collectActiveBrowseFacets(q)
 	noExtraFilters = noExtraFilters && !hasDisjunction
@@ -1875,7 +1899,7 @@ func (s *Service) resolveBrowseTotal(
 	}
 
 	isPG := store.DialectOf(s.db) == store.Postgres
-	if core.BoundedItemTotals(ctx) && !core.ExactListingTotal(ctx) {
+	if core.BoundedItemTotals(ctx) && !core.ExactListingTotal(ctx) && !plan.viewerDriven {
 		query, args := plan.countQuery(isPG, true)
 		var total int
 		err := store.ScanRead(ctx, s.catalogueReader(ctx), query, args, &total)
