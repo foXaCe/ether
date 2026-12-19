@@ -237,23 +237,33 @@ func gateSequence(cs []perfharness.Client, quick bool) []perfharness.Client {
 // restrictedListings is the Plex Apple TV client's whole-library listing
 // steps under its own name, for the restricted viewer's pass.
 func restrictedListings(cs []perfharness.Client) []perfharness.Client {
+	var out []perfharness.Client
 	for _, c := range cs {
-		if c.Name != "plex-appletv" {
+		var listed map[string]bool
+		switch c.Name {
+		case "plex-appletv":
+			listed = map[string]bool{"/library/sections": true, "shows allLeaves p1": true, "shows allLeaves deep": true, "shows all type=4 p1": true, "shows all type=3 p1": true,
+				"plugin Home cold Home": true, "plugin Recommended cold Home": true, "plugin collection Recommended cold Home": true}
+		case "infuse-jellyfin":
+			// The restricted viewer's exact whole-server episode totals
+			// (#1427) come from the same maintained counts.
+			listed = map[string]bool{"episodes recursive total": true, "episodes recursive total deep": true, "episodes recursive IsPlayed DatePlayed": true}
+		default:
 			continue
 		}
-		c.Name = "plex-appletv restricted"
+		c.Name += " restricted"
 		var steps []perfharness.Step
 		for _, st := range c.Steps {
-			switch st.Name {
-			case "/library/sections", "shows allLeaves p1", "shows allLeaves deep", "shows all type=4 p1", "shows all type=3 p1",
-				"plugin Home cold Home", "plugin Recommended cold Home", "plugin collection Recommended cold Home":
+			if listed[st.Name] {
 				steps = append(steps, st)
 			}
 		}
-		c.Steps = steps
-		return []perfharness.Client{c}
+		if len(steps) > 0 {
+			c.Steps = steps
+			out = append(out, c)
+		}
 	}
-	return nil
+	return out
 }
 
 // perfAppStarted, when set, learns each scale's App (the gate's own proof).
@@ -977,8 +987,12 @@ WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err !
 		r.Sequential(ctx, "cold", viewers[perfharness.RestrictedViewer:perfharness.RestrictedViewer+1], restricted)
 		r.Sequential(ctx, "warm", viewers[perfharness.RestrictedViewer:perfharness.RestrictedViewer+1], restricted)
 		cs = append(cs, restricted...)
+		restrictedClient := map[string]bool{}
+		for _, c := range restricted {
+			restrictedClient[c.Name] = true
+		}
 		for _, res := range r.Results() {
-			if res.Client != restricted[0].Name {
+			if !restrictedClient[res.Client] {
 				continue
 			}
 			t.Logf("%s: restricted %s: %d, %d bytes", name, res.Step, res.Status, res.Bytes)
@@ -987,7 +1001,8 @@ WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err !
 			}
 			// Page 1 of each listing must hold titles: an empty container
 			// would pass the scale comparison without measuring anything.
-			if res.Step != "/library/sections" && !strings.HasSuffix(res.Step, "deep") && res.Bytes < 4096 {
+			// A one-item total probe is small by design.
+			if res.Step != "/library/sections" && !strings.HasSuffix(res.Step, "deep") && !strings.Contains(res.Step, "total") && res.Bytes < 4096 {
 				t.Errorf("%s: restricted viewer %s listed nothing (%d bytes)", name, res.Step, res.Bytes)
 			}
 		}

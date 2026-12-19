@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +46,13 @@ func TestMediaBrowserDeepEpisodePaging(t *testing.T) {
 	if err := a.users.UpdateUser(ctx, *kid); err != nil {
 		t.Fatal(err)
 	}
+	viewerID, err := local.CreateViewer(ctx, "viewer", "password-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.users.RefreshViewers(ctx); err != nil {
+		t.Fatal(err)
+	}
 	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +71,19 @@ func TestMediaBrowserDeepEpisodePaging(t *testing.T) {
 		}
 	}
 
+	// Played episodes for the IsPlayed totals. The kid's plays in the
+	// TV-MA series 1 are hidden from them and never count.
+	played := map[int64][]core.RatingKey{viewerID: keys[perSeries : perSeries+30], kidID: append(slices.Clone(keys[:5]), keys[2*perSeries:2*perSeries+20]...)}
+	for user, watched := range played {
+		for n, key := range watched {
+			at := time.Now().Add(-time.Duration(n+1) * time.Minute).UnixNano()
+			if _, err := a.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,duration_ns,view_count,counted,last_viewed_at,updated_at,watch_at) VALUES(?,?,?,1,1,?,?,?)`,
+				user, int64(key), int64(45*time.Minute), at, at, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
 	reversedKeys := slices.Clone(keys)
 	slices.Reverse(reversedKeys)
 	descTitleKeys := append(slices.Clone(keys[titleSplit:]), keys[perSeries:titleSplit]...)
@@ -77,33 +98,54 @@ func TestMediaBrowserDeepEpisodePaging(t *testing.T) {
 			handler := inst.Handler()
 
 			t.Run("plain root page", func(t *testing.T) {
-				token, err := grants.Issue(ctx, owner.ID, nil, string(protocol), core.Device{ID: "plain-episode-page"})
-				if err != nil {
-					t.Fatal(err)
-				}
-				uid, _ := ids.GUID(ids.User, owner.ID)
-				for _, tc := range []struct {
-					path  string
-					total int
-				}{
-					{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Limit=1", core.ItemTotalMatchLimit},
-					{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1&Fields=Overview&EnableImages=false", core.ItemTotalMatchLimit},
-					{"/Items?IncludeItemTypes=Movie,Episode&Limit=1", core.ItemTotalMatchLimit},
-					{"/Items?IncludeItemTypes=Episode&Limit=1&EnableTotalRecordCount=false", 0},
-				} {
-					r := httptest.NewRequest(http.MethodGet, tc.path, nil)
-					r.RemoteAddr = "192.0.2.20:1234"
-					r.Header.Set("Authorization", `MediaBrowser Client="TV", DeviceId="plain-episode-page", Token="`+token+`"`)
-					w := httptest.NewRecorder()
-					handler.ServeHTTP(w, r)
-					var page struct {
-						Items            []struct{ ID string }
-						TotalRecordCount int
+				// Every recursive Episode total is the exact number of
+				// episodes the viewer can see, at the first page and deep,
+				// from the maintained counts (#1427).
+				for _, viewer := range []struct {
+					id           int64
+					total, plays int
+				}{{owner.ID, len(keys), 0}, {kidID, len(keys) - perSeries, 20}, {viewerID, len(keys), 30}} {
+					token, err := grants.Issue(ctx, viewer.id, nil, string(protocol), core.Device{ID: "plain-episode-page"})
+					if err != nil {
+						t.Fatal(err)
 					}
-					if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil ||
-						len(page.Items) != 1 || page.Items[0].ID != ids.RatingKeyGUID(keys[0]) ||
-						page.TotalRecordCount != tc.total {
-						t.Fatalf("%s: HTTP %d, page %+v, want one episode and total %d", tc.path, w.Code, page, tc.total)
+					uid, _ := ids.GUID(ids.User, viewer.id)
+					for _, tc := range []struct {
+						path   string
+						total  int
+						offset int
+					}{
+						{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Limit=1", viewer.total, 0},
+						{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1&Fields=Overview&EnableImages=false", viewer.total, 0},
+						{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1&StartIndex=2040", viewer.total, 2040},
+						{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1&StartIndex=10000", viewer.total, 10000},
+						{"/Items?IncludeItemTypes=Movie,Episode&Limit=1&UserId=" + uid, viewer.total, 0},
+						{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=25", viewer.plays, 0},
+						{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true&Filters=IsPlayed&Limit=10&StartIndex=10", viewer.plays, 10},
+						{"/Users/" + uid + "/Items?IncludeItemTypes=Episode&Recursive=true&Filters=IsUnplayed&Limit=1", viewer.total - viewer.plays, 0},
+						{"/Items?IncludeItemTypes=Episode&Limit=1&EnableTotalRecordCount=false", 0, 0},
+					} {
+						r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+						r.RemoteAddr = "192.0.2.20:1234"
+						r.Header.Set("Authorization", `MediaBrowser Client="TV", DeviceId="plain-episode-page", Token="`+token+`"`)
+						w := httptest.NewRecorder()
+						handler.ServeHTTP(w, r)
+						var page struct {
+							Items            []struct{ ID string }
+							TotalRecordCount int
+						}
+						want := min(max(viewer.total, viewer.plays)-tc.offset, 1)
+						if strings.Contains(tc.path, "Filters=IsPlayed") {
+							want = min(viewer.plays-tc.offset, 25)
+							if strings.Contains(tc.path, "Limit=10") {
+								want = min(max(viewer.plays-tc.offset, 0), 10)
+							}
+						}
+						if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil ||
+							len(page.Items) != want || page.TotalRecordCount != tc.total {
+							t.Fatalf("viewer %d %s: HTTP %d, %d items and total %d, want %d items and total %d",
+								viewer.id, tc.path, w.Code, len(page.Items), page.TotalRecordCount, want, tc.total)
+						}
 					}
 				}
 			})
@@ -220,10 +262,9 @@ func assertDeepEpisodePages(t *testing.T, handler http.Handler, path, token stri
 		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
 			t.Fatalf("offset %d: %v", offset, err)
 		}
-		total := page.TotalRecordCount
-		windowEnd := min(len(want), offset+limit)
-		if offset < len(want) && (total < windowEnd || windowEnd < len(want) && total <= windowEnd || total > len(want)) {
-			t.Fatalf("offset %d: TotalRecordCount = %d, window ends at %d of %d", offset, total, windowEnd, len(want))
+		// Totals are exact at every offset (#1427).
+		if total := page.TotalRecordCount; offset < len(want) && total != len(want) {
+			t.Fatalf("offset %d: TotalRecordCount = %d, want %d", offset, total, len(want))
 		}
 		if protocol == "jellyfin" && page.StartIndex != offset {
 			t.Fatalf("offset %d: returned StartIndex %d", offset, page.StartIndex)
