@@ -2055,7 +2055,14 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		if !errors.Is(err, core.ErrStreamLimit) {
 			f.failedSess = s
 		}
-		if core.SourceRetryAt(err).IsZero() {
+		switch {
+		case errors.Is(err, core.ErrForegroundOnly) && !core.ExplicitPlay(ctx):
+			// A speculative preparation (a disc-menu prewarm, a detail
+			// read) reached a source only Play may open, such as a torrent
+			// not yet on the debrid account. Nothing failed: Play opens it
+			// with its own permission.
+			log.Debug("speculative preparation left the source to Play", "err", err)
+		case core.SourceRetryAt(err).IsZero():
 			log.Info("prepare failed", "err", err)
 		}
 		if !exact && digitalReleaseSearchExhausted(err) &&
