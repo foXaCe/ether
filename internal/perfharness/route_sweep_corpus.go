@@ -167,6 +167,11 @@ func sweepContractSteps(client Client) []Step {
 			"/Items?Recursive=true&MinCommunityRating=7.5&OfficialRatings=PG-13%7CDE-16&Studios=Sweep%20Studio&MinRuntimeTicks=600000000&SortBy=PremiereDate&SortOrder=Descending",
 			"/Items?Recursive=true&IncludeItemTypes=Movie,Series&MinCommunityRating=7.5&Studios=Sweep%20Studio&SearchTerm=Star&StartIndex=24&Limit=24&SortBy=PremiereDate&SortOrder=Descending",
 			"/Items?IncludeItemTypes=Playlist&Limit=10",
+			// The whole-server episode listing as Jellyfin apps send it
+			// (#1427): its total and first page must not follow the
+			// number of stored episodes.
+			"/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1",
+			"/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=25",
 		}
 	case "vela":
 		// Calendar, collection detail and library pagination contracts.
