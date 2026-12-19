@@ -253,16 +253,24 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 		if !admitted {
 			return
 		}
+		var found []personalShelf
 		loaded := func() []personalShelf {
 			defer finishBuild()
 			var pending atomic.Bool
 			shelves := i.loadPersonalShelves(frontend.WithFullHomeWorkPending(ctx, func() { pending.Store(true) }), &viewer, dev)
-			if ctx.Err() != nil || pending.Load() || i.policyGeneration(ctx) != gen.policy {
+			if ctx.Err() != nil || i.policyGeneration(ctx) != gen.policy {
+				return nil
+			}
+			if pending.Load() {
+				// Rows still filling are not kept as loaded shelves. The
+				// shelves found so far can still name the layout.
+				found = shelves
 				return nil
 			}
 			return shelves
 		}()
 		if loaded == nil {
+			i.rememberPendingIdentities(key, gen, cfg, found)
 			return
 		}
 		save := i.rememberLoaded(key, gen, cfg, &viewer, loaded)
@@ -791,11 +799,63 @@ func (i *instance) loadedPersonalShelves(ctx context.Context, v *frontend.Viewer
 }
 
 // layoutPersonalShelves reads the shelves that define a client's Home layout:
-// the folder list and Emby's HomeSections. Clients keep that list, so it
-// waits for the shared build to finish rather than answering without the
-// owner's rows. The request context still bounds the wait.
+// the folder list and Emby's HomeSections. Clients keep that list, so a
+// shelf must never drop out of it while its rows are still being built. Home
+// rows stay pending for minutes at a time: after a restart until the
+// recommendation models are built, and while an upgrade finishes in the
+// background. A build with any row pending is not kept as loaded shelves, so
+// waiting for one answered with no shelves at all (#1581: the Networks shelf
+// and every other Home folder vanished from Jellyfin's Views until the
+// upgrade steps had finished).
+//
+// It answers from the last list the viewer had, this device's identity list
+// or the list saved for the viewer, and refreshes it in the background. Only
+// a viewer with no list yet, or whose policy changed since the list was made,
+// waits for the shared build, bounded by the request. That viewer then gets
+// the shelves the build found, even while some of its rows are pending.
 func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device) []personalShelf {
-	return i.loadedPersonalShelvesWithin(ctx, v, dev, 0)
+	cfg := i.personalConfig()
+	if v == nil || i.host.Experience == nil || dev.ID == "" {
+		return nil
+	}
+	key := personalCacheKey(string(i.protocol), v, dev, cfg)
+	gen := i.personalHomeGeneration(ctx, v.ID)
+	i.personal.mu.Lock()
+	slot, ok := i.personal.items[key]
+	saved := i.personal.saved[personalSavedKey(string(i.protocol), v.ID, cfg)]
+	i.personal.mu.Unlock()
+	if ok && slot.gen == gen && time.Since(slot.at) < personalIdentityTTL {
+		return cloneShelves(slot.shelves)
+	}
+	// A policy change can change which shelves the viewer has. The list
+	// from before it is not served; the build decides.
+	if !ok || slot.gen.policy == gen.policy {
+		last := slot.shelves
+		if len(last) == 0 {
+			if len(saved) == 0 {
+				saved = i.readPersonalIdentities(ctx, v.ID, cfg)
+			}
+			last = saved
+		}
+		if len(last) > 0 {
+			i.personal.mu.Lock()
+			i.fillPersonalShelvesLocked(key, gen, cfg, v, dev)
+			i.personal.mu.Unlock()
+			return cloneShelves(last)
+		}
+	}
+	if shelves := i.loadedPersonalShelvesWithin(ctx, v, dev, 0); shelves != nil {
+		return shelves
+	}
+	// The build finished with rows still pending, or the request ended
+	// first. What it found is in the identity list (rememberPendingIdentities).
+	i.personal.mu.Lock()
+	slot, ok = i.personal.items[key]
+	i.personal.mu.Unlock()
+	if ok && slot.gen.policy == gen.policy {
+		return cloneShelves(slot.shelves)
+	}
+	return nil
 }
 
 // loadedPersonalShelvesWithin waits up to wait for an unfinished build, or
@@ -844,6 +904,11 @@ func (i *instance) rememberLoaded(key string, gen personalHomeStamp, cfg persona
 	}
 	i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, shelves: cloneLoaded(loaded)}
 	i.personal.mu.Unlock()
+	return i.cachePersonalIdentities(key, gen, cfg, v, shelfIdentities(loaded))
+}
+
+// shelfIdentities is the part of loaded shelves the identity list keeps.
+func shelfIdentities(loaded []personalShelf) []personalShelf {
 	identities := make([]personalShelf, len(loaded))
 	for n, shelf := range loaded {
 		shelf.titles = nil
@@ -852,7 +917,29 @@ func (i *instance) rememberLoaded(key string, gen personalHomeStamp, cfg persona
 		shelf.row.Handle = ""
 		identities[n] = shelf
 	}
-	return i.cachePersonalIdentities(key, gen, cfg, v, identities)
+	return identities
+}
+
+// rememberPendingIdentities keeps the shelves a build found while some of its
+// rows were still pending, for a device that has no identity list at all. The
+// list is stale from the start, so the next read builds again, and it is never
+// saved for the viewer: a complete list, older or newer, always wins.
+func (i *instance) rememberPendingIdentities(key string, gen personalHomeStamp, cfg personalHomeConfig, found []personalShelf) {
+	if len(found) == 0 {
+		return
+	}
+	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	if cfg != i.personalConfig() {
+		return
+	}
+	if slot, ok := i.personal.items[key]; ok && len(slot.shelves) > 0 {
+		return
+	}
+	if i.personal.items == nil {
+		i.personal.items = map[string]personalIdentitySlot{}
+	}
+	i.personal.items[key] = personalIdentitySlot{gen: gen, shelves: shelfIdentities(found)}
 }
 
 func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf personalShelf) map[string]any {
@@ -874,19 +961,9 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 }
 
 func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, items []any) []any {
-	ctx, dev := r.Context(), device(r)
-	key := personalCacheKey(string(i.protocol), v, dev, i.personalConfig())
-	gen := i.personalHomeGeneration(ctx, v.ID)
-	i.personal.mu.Lock()
-	slot, ok := i.personal.items[key]
-	i.personal.mu.Unlock()
-	// The view list needs folder names and counts, which the identity cache
-	// already holds. A first request without fresh identities still loads Home.
-	shelves := slot.shelves
-	if !ok || slot.gen != gen || time.Since(slot.at) >= personalIdentityTTL {
-		shelves = i.layoutPersonalShelves(ctx, v, dev)
-	}
-	shelves = i.personalViewShelves(r, shelves)
+	// The view list needs folder names and counts, which the identity list
+	// holds.
+	shelves := i.personalViewShelves(r, i.layoutPersonalShelves(r.Context(), v, device(r)))
 	if len(shelves) == 0 {
 		return items
 	}

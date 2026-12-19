@@ -28,9 +28,11 @@ import (
 //     finished long before a long one.
 //   - A migration that only creates or drops plain indexes is a unit of the
 //     online work queue too: one index per writer turn that nothing
-//     interrupts (buildIndexTurn). It is applied in its place instead when a migration the upgrade applies
-//     after it was written to run after it: one that names one of its
-//     indexes, or that drops or renames what one of them is built on
+//     interrupts (buildIndexTurn), every index it creates before any it
+//     drops, so its readers keep the old index until the new one exists.
+//     It is applied in its place instead when a migration the upgrade
+//     applies after it was written to run after it: one that names one of
+//     its indexes, or that drops or renames what one of them is built on
 //     (keepsItsPlace). A migration applied by Go code is read from what it
 //     declares it does by name (RegisterSQLiteSchemaChanges).
 //   - A migration that follows a deferred one (same component, or a component
@@ -225,6 +227,25 @@ func onlineIndexOps(m migration) []onlineIndexOp {
 		seen[key] = true
 		ops = append(ops, op)
 	}
+	// Expand, then contract. Online, each statement is a writer turn of its
+	// own and readers run between them, so a migration that replaces an
+	// index (DROP INDEX old; CREATE INDEX new) built as written leaves its
+	// readers with neither for as long as the new index takes to build, and
+	// SQLite plans their statements as scans. Every index the migration
+	// creates is built before any it drops goes: a reader keeps the old
+	// index until the new one is there. The names are distinct (above), so
+	// the order changes nothing but when each index exists; the schema the
+	// migration leaves is the same.
+	slices.SortStableFunc(ops, func(a, b onlineIndexOp) int {
+		switch {
+		case a.drop == b.drop:
+			return 0
+		case b.drop:
+			return -1
+		default:
+			return 1
+		}
+	})
 	return ops
 }
 
