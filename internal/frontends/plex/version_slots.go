@@ -21,14 +21,36 @@ func versionIdentity(v frontend.ReleaseVariant) string {
 	return v.Release.ID
 }
 
-// orderPlexVersionMenu keeps Auto first and sorts configured Plex menus by
-// resolution descending, ready before fetch, and filled before placeholders.
-// Synthetic test menus without KindAutoVersionID retain their authored order.
+// orderPlexVersionMenu keeps Auto first and orders configured Plex menus by
+// facts of each row's file (quality.OrderedVersionMenu), so a position a Plex
+// app kept names the same version on every request. Exact-release offers
+// follow every configured row: they come and go with the search, and must
+// not move the configured rows. Synthetic test menus without
+// KindAutoVersionID retain their authored order.
+//
+// The anchor row (the file the resolver filled the rows against, listed on
+// its own only while Auto presents another file) comes last of all, so its
+// coming and going moves no other row.
 func orderPlexVersionMenu(versions []frontend.ReleaseVariant) []frontend.ReleaseVariant {
 	if len(versions) <= 1 || versions[0].ID != frontend.KindAutoVersionID {
 		return versions
 	}
-	return quality.OrderedVersionMenu(versions)
+	return quality.OrderedVersionMenuAfter(versions, func(v frontend.ReleaseVariant) bool { return isReleaseChoice(v.ID) })
+}
+
+// orderAppendedPlexVersions keeps the first issued rows of a menu a Plex app
+// already holds exactly where they are, and orders only the rows appended
+// after them. The app can send a position from the issued menu, so a reopen
+// that adds rows must not re-sort the rows it already listed.
+func orderAppendedPlexVersions(versions []frontend.ReleaseVariant, issued int) []frontend.ReleaseVariant {
+	if issued <= 1 {
+		return orderPlexVersionMenu(versions)
+	}
+	if issued >= len(versions) {
+		return versions
+	}
+	tail := orderPlexVersionMenu(append([]frontend.ReleaseVariant{versions[0]}, versions[issued:]...))
+	return append(slices.Clone(versions[:issued]), tail[1:]...)
 }
 
 type slotMediaRender func(context.Context, map[frontend.VariantRef]int64) []model.Media

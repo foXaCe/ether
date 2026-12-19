@@ -1,6 +1,7 @@
 package quality
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,10 +81,45 @@ func SameReleaseCopy(a, b core.Release) bool {
 }
 
 // OrderedVersionMenu keeps Auto first (and any trailing MoreVersions action
-// last) while ordering all other rows by resolution descending (2160p, 1080p,
-// 720p, SD, unknown), then ready copies before fetch copies, filled copies
-// before placeholders, and existing preference ranking within ties.
+// last) and orders every other row by facts of the file the row names, so the
+// same rows always come back in the same order. Plex apps name a version by
+// its position (mediaIndex), and can send a position kept from an earlier
+// list, so a row must not move between requests, restarts or upgrades:
+//
+//  1. the cut: the standard cut first, then other cuts by name, so each cut's
+//     rows stay together;
+//  2. resolution descending (2160p, 1080p, 720p, SD, unknown), read from the
+//     release (or the slot's tier), then from the probe;
+//  3. filled rows before rows no file fills yet;
+//  4. the larger file first;
+//  5. the order the menu listed them in.
+//
+// Readiness and availability are not ordering keys. They change while the
+// title is listed (a download finishes, a source goes away), and a row that
+// moved for them would turn a kept mediaIndex into another version.
 func OrderedVersionMenu(versions []core.ReleaseVariant) []core.ReleaseVariant {
+	return OrderedVersionMenuAfter(versions, nil)
+}
+
+// OrderedVersionMenuAfter orders like OrderedVersionMenu, and lists every row
+// extra reports after all other rows. Exact-release offers go there: they
+// come and go with the search, and must not move the configured rows.
+//
+// An anchor row (a positional menu lists the file its rows were filled
+// against on its own only while Auto presents another file) comes last of
+// all, so its coming and going moves no other row.
+func OrderedVersionMenuAfter(versions []core.ReleaseVariant, extra func(core.ReleaseVariant) bool) []core.ReleaseVariant {
+	if slices.ContainsFunc(versions, MenuAnchorRow) {
+		var rest, anchors []core.ReleaseVariant
+		for _, v := range versions {
+			if MenuAnchorRow(v) {
+				anchors = append(anchors, v)
+			} else {
+				rest = append(rest, v)
+			}
+		}
+		return append(OrderedVersionMenuAfter(rest, extra), anchors...)
+	}
 	out := slices.Clone(versions)
 	if len(out) <= 1 {
 		return out
@@ -106,21 +142,93 @@ func OrderedVersionMenu(versions []core.ReleaseVariant) []core.ReleaseVariant {
 		return 1
 	}
 	slices.SortStableFunc(out[start:end], func(a, b core.ReleaseVariant) int {
-		if ha, hb := versionOrderHeight(a), versionOrderHeight(b); ha != hb {
+		if extra != nil {
+			if ea, eb := boolRank(!extra(a)), boolRank(!extra(b)); ea != eb {
+				return ea - eb
+			}
+		}
+		if c := compareMenuEditions(a.MenuEdition, b.MenuEdition); c != 0 {
+			return c
+		}
+		if ha, hb := versionStableHeight(a), versionStableHeight(b); ha != hb {
 			return hb - ha
-		}
-		if ra, rb := boolRank(versionReady(a)), boolRank(versionReady(b)); ra != rb {
-			return ra - rb
-		}
-		if ua, ub := boolRank(a.Availability != core.VersionUnavailable), boolRank(b.Availability != core.VersionUnavailable); ua != ub {
-			return ua - ub
 		}
 		if pa, pb := boolRank(!versionPlaceholder(a)), boolRank(!versionPlaceholder(b)); pa != pb {
 			return pa - pb
 		}
-		return 0
+		return cmp.Compare(versionStableSize(b), versionStableSize(a))
 	})
 	return out
+}
+
+// MenuAnchorRow reports a positional menu's anchor row: the file the menu's
+// rows were filled against, listed on its own while Auto presents another.
+func MenuAnchorRow(v core.ReleaseVariant) bool {
+	return !v.Auto && v.MenuAnchor != "" && v.ID == v.MenuAnchor
+}
+
+// MenuEdition is the cut a menu shows for a release: its edition, or the
+// standard cut when the release names none.
+func MenuEdition(rel core.Release) string {
+	if rel.Info.Edition == "" {
+		return releaseparse.DefaultVersionEdition
+	}
+	return releaseparse.VersionEditionLabel(rel.Info.Edition)
+}
+
+// versionStableHeight is the row's resolution tier as its release (or the
+// slot's tier) states it. A probe only fills in a release that states none,
+// so a finished probe does not move the row.
+//
+// A row no file fills yet sorts by the tier its selector names. A selector
+// that names none (an alternative, another-quality or language row) takes
+// the viewer's profile height as its planning height, which differs at home
+// and away; it sorts as unknown so the same menu orders alike everywhere.
+func versionStableHeight(v core.ReleaseVariant) int {
+	if versionPlaceholder(v) {
+		if slot, ok := core.ParseVersionSlotSelector(v.ID); ok && slot.Kind != "auto" {
+			return normalizeResolutionBucket(core.ResolutionTier(0, slot.Height))
+		}
+	}
+	info := v.Release.Info
+	if !versionPlaceholder(v) && info.Height == 0 && v.Release.Name != "" {
+		info = releaseparse.Parse(v.Release.Name)
+	}
+	if tier := info.ResolutionTier(); tier > 0 {
+		return normalizeResolutionBucket(tier)
+	}
+	return versionOrderHeight(v)
+}
+
+// compareMenuEditions puts the standard cut first and orders the other cuts
+// by name. A row with no cut label (a row no file fills yet, or a menu that
+// lists one cut) is the standard cut: it sorts among the Theatrical rows, so
+// it does not move when a file fills it and it gains its label.
+func compareMenuEditions(a, b string) int {
+	norm := func(edition string) string {
+		if edition == "" {
+			return releaseparse.DefaultVersionEdition
+		}
+		return edition
+	}
+	a, b = norm(a), norm(b)
+	rank := func(edition string) int {
+		if edition == releaseparse.DefaultVersionEdition {
+			return 0
+		}
+		return 1
+	}
+	if ra, rb := rank(a), rank(b); ra != rb {
+		return ra - rb
+	}
+	return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+}
+
+func versionStableSize(v core.ReleaseVariant) int64 {
+	if versionPlaceholder(v) {
+		return 0
+	}
+	return v.Release.Size
 }
 
 // ReadyVersionLabel renders the localized "Ready" status word for a locale.
