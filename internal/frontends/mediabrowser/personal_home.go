@@ -118,11 +118,16 @@ type personalCredit struct {
 }
 
 type personalIdentityCache struct {
-	mu           sync.Mutex
-	items        map[string]personalIdentitySlot
-	saved        map[string][]personalShelf
-	loaded       map[string]personalIdentitySlot
-	inflight     map[string]chan struct{}
+	mu       sync.Mutex
+	items    map[string]personalIdentitySlot
+	saved    map[string][]personalShelf
+	loaded   map[string]personalIdentitySlot
+	inflight map[string]chan struct{}
+	// retryAt holds, per identity list, when a background refresh may next
+	// start after one that could not finish its rows (pending Home rows,
+	// or a build that was not admitted). A layout read keeps answering from
+	// the last list meanwhile instead of starting a build per request.
+	retryAt      map[string]time.Time
 	pending      []personalCredit
 	issueTimer   *time.Timer
 	creditsReady chan struct{}
@@ -271,8 +276,17 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 		}()
 		if loaded == nil {
 			i.rememberPendingIdentities(key, gen, cfg, found)
+			i.personal.mu.Lock()
+			if i.personal.retryAt == nil {
+				i.personal.retryAt = map[string]time.Time{}
+			}
+			i.personal.retryAt[key] = time.Now().Add(personalIdentityTTL)
+			i.personal.mu.Unlock()
 			return
 		}
+		i.personal.mu.Lock()
+		delete(i.personal.retryAt, key)
+		i.personal.mu.Unlock()
 		save := i.rememberLoaded(key, gen, cfg, &viewer, loaded)
 		// Publish both in-memory caches before releasing waiters. The disk
 		// copy can follow independently.
@@ -344,6 +358,20 @@ type storedPersonalShelf struct {
 	Name           string              `json:"name"`
 	Kind           string              `json:"kind"`
 	Count          int                 `json:"count"`
+}
+
+// sameShelfIdentities reports whether two identity lists save as the same
+// list.
+func sameShelfIdentities(a, b []personalShelf) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	ea, err := encodeShelves(a)
+	if err != nil {
+		return false
+	}
+	eb, err := encodeShelves(b)
+	return err == nil && string(ea) == string(eb)
 }
 
 func encodeShelves(in []personalShelf) ([]byte, error) {
@@ -431,6 +459,9 @@ func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cf
 	}
 	i.personal.items[key] = personalIdentitySlot{at: time.Now(), gen: gen, shelves: identities}
 	savedKey := personalSavedKey(string(i.protocol), v.ID, cfg)
+	// A refresh that finds the list the viewer already has saves nothing:
+	// the saved list is only written when the shelves change.
+	unchanged := sameShelfIdentities(i.personal.saved[savedKey], identities)
 	i.personal.saved[savedKey] = cloneShelves(identities)
 	prefix := fmt.Sprintf("%s\n%d\n", i.protocol, v.ID)
 	for existing := range i.personal.saved {
@@ -447,6 +478,10 @@ func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cf
 		if strings.HasPrefix(existing, prefix) && !strings.HasSuffix(existing, "\n"+personalConfigKey(cfg)) {
 			delete(i.personal.items, existing)
 		}
+	}
+	if unchanged {
+		i.personal.mu.Unlock()
+		return nil
 	}
 	if i.personal.saveSeq == nil {
 		i.personal.saveSeq = map[string]uint64{}
@@ -838,8 +873,14 @@ func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer
 			last = saved
 		}
 		if len(last) > 0 {
+			// The refresh runs off the request and writes nothing in it.
+			// One viewer has at most one refresh at a time, whichever of
+			// their devices asked, and a refresh that ended with rows
+			// still pending is not started again before retryAt.
 			i.personal.mu.Lock()
-			i.fillPersonalShelvesLocked(key, gen, cfg, v, dev)
+			if !i.viewerRefreshingLocked(v.ID) && !time.Now().Before(i.personal.retryAt[key]) {
+				i.fillPersonalShelvesLocked(key, gen, cfg, v, dev)
+			}
 			i.personal.mu.Unlock()
 			return cloneShelves(last)
 		}
@@ -856,6 +897,18 @@ func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer
 		return cloneShelves(slot.shelves)
 	}
 	return nil
+}
+
+// viewerRefreshingLocked reports whether a shelf build for any of the
+// viewer's devices is running. The caller holds personal.mu.
+func (i *instance) viewerRefreshingLocked(viewerID int64) bool {
+	prefix := fmt.Sprintf("%s\n%d\n", i.protocol, viewerID)
+	for key := range i.personal.inflight {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // loadedPersonalShelvesWithin waits up to wait for an unfinished build, or
