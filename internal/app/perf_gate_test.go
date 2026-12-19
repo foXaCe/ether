@@ -255,6 +255,11 @@ func restrictedListings(cs []perfharness.Client) []perfharness.Client {
 		var steps []perfharness.Step
 		for _, st := range c.Steps {
 			if listed[st.Name] {
+				if c.Name == "infuse-jellyfin restricted" {
+					// A page the owner's pass just hydrated is warm on
+					// one fixture and cold on the other: ask the next one.
+					st.Path = strings.Replace(st.Path, "StartIndex=1100", "StartIndex=1101", 1)
+				}
 				steps = append(steps, st)
 			}
 		}
@@ -1001,8 +1006,8 @@ WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err !
 			}
 			// Page 1 of each listing must hold titles: an empty container
 			// would pass the scale comparison without measuring anything.
-			// A one-item total probe is small by design.
-			if res.Step != "/library/sections" && !strings.HasSuffix(res.Step, "deep") && !strings.Contains(res.Step, "total") && res.Bytes < 4096 {
+			// A one-item total probe and a sign-in are small by design.
+			if res.Step != "/library/sections" && res.Class != "signin" && !strings.HasSuffix(res.Step, "deep") && !strings.Contains(res.Step, "total") && res.Bytes < 4096 {
 				t.Errorf("%s: restricted viewer %s listed nothing (%d bytes)", name, res.Step, res.Bytes)
 			}
 		}

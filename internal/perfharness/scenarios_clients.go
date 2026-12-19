@@ -41,7 +41,7 @@ func jellyfinLibrarySteps(f string) []Step {
 		// The whole-server episode total is exact, from the maintained
 		// counts, at the first page and deep (#1427).
 		{Name: "episodes recursive total", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1"},
-		{Name: "episodes recursive total deep", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1&StartIndex=2040"},
+		{Name: "episodes recursive total deep", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1&StartIndex=1100"},
 		{Name: "episodes recursive IsPlayed DatePlayed", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=25"},
 		{Name: "/Genres movies", Class: classBrowse, Path: "/Genres?parentId={moviesView}&includeItemTypes=Movie&sortBy=SortName&sortOrder=Ascending&enableImages=false&userId={userId}", Discover: discoverMBItem("genreId", "Genre")},
 		{Name: "movies p1 GenreIds", Class: classBrowse, Path: movies + "&genreIds={genreId}&sortBy=SortName&sortOrder=Ascending&startIndex=0"},

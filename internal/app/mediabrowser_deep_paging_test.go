@@ -197,7 +197,7 @@ func seedDeepEpisodePaging(t *testing.T, a *App, series, seasons, episodes, spli
 	}
 	defer tx.Rollback()
 
-	const sequence = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?) `
+	const sequence = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<CAST(? AS BIGINT)) `
 	seed := []struct {
 		sql  string
 		args []any
@@ -205,22 +205,22 @@ func seedDeepEpisodePaging(t *testing.T, a *App, series, seasons, episodes, spli
 		{sequence + `
 INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,year,released_ts,last_air_ts,
  content_rating,enforcement_rating,content_rating_rank,child_count,leaf_count,browsable,detail,detail_at,added_at,fetched_at)
-SELECT ?+i,'show',i,'Fixture series','fixture series',2020,?,?,
+SELECT CAST(? AS BIGINT)+i,'show',i,'Fixture series','fixture series',2020,?,?,
  CASE WHEN i=1 THEN 'TV-MA' ELSE 'TV-G' END, CASE WHEN i=1 THEN 'TV-MA' ELSE 'TV-G' END,
- CASE WHEN i=1 THEN ? ELSE ? END,?,?,1,1,?,?,? FROM n`,
+ CASE WHEN i=1 THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END,?,?,1,1,?,?,? FROM n`,
 			[]any{series, core.ShowKey(0), released, released,
 				int(contentrating.EnforceLevelOf("TV-MA")), int(contentrating.EnforceLevelOf("TV-G")),
 				seasons, seasons * episodes, stamp, stamp, stamp}},
 		{sequence + `
 INSERT INTO catalog_titles(key,type,show_key,show_tmdb,show_title,title,sort_title,season,year,released_ts,
  child_count,browsable,detail,detail_at,added_at,fetched_at)
-SELECT ?+t.tmdb_id*10000+n.i,'season',t.key,t.tmdb_id,t.title,'Fixture season','fixture season',n.i,2020,t.released_ts,
+SELECT CAST(? AS BIGINT)+t.tmdb_id*10000+n.i,'season',t.key,t.tmdb_id,t.title,'Fixture season','fixture season',n.i,2020,t.released_ts,
  ?,1,1,?,?,? FROM catalog_titles t CROSS JOIN n WHERE t.type='show'`,
 			[]any{seasons, core.SeasonKey(0, 0), episodes, stamp, stamp, stamp}},
 		{sequence + `
 INSERT INTO catalog_titles(key,type,show_key,show_tmdb,show_title,season_title,title,sort_title,season,episode,
  year,released_ts,content_rating,enforcement_rating,content_rating_rank,browsable,detail,detail_at,added_at,fetched_at)
-SELECT ?+s.show_tmdb*10000000+s.season*10000+n.i,'episode',s.show_key,s.show_tmdb,s.show_title,s.title,
+SELECT CAST(? AS BIGINT)+s.show_tmdb*10000000+s.season*10000+n.i,'episode',s.show_key,s.show_tmdb,s.show_title,s.title,
  CASE WHEN s.show_tmdb<=? THEN 'Fixture episode A' ELSE 'Fixture episode B' END,
  CASE WHEN s.show_tmdb<=? THEN 'fixture episode a' ELSE 'fixture episode b' END,
  s.season,n.i,2020,s.released_ts,t.content_rating,t.enforcement_rating,t.content_rating_rank,1,1,?,?,?
