@@ -94,9 +94,10 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 			return core.Page{}, false, err
 		}
 	}
+	// The count follows the viewer's played rows, so it is exact for client
+	// listings as well (catalog CountPlayedEpisodes).
 	offset := max(q.Offset, 0)
-	cappedTotal := core.BoundedItemTotals(ctx) && total == core.ItemTotalMatchLimit
-	if !q.NoTotal && !cappedTotal && (total == 0 || offset >= total) {
+	if !q.NoTotal && (total == 0 || offset >= total) {
 		return core.Page{Items: []core.Title{}, Total: total}, true, nil
 	}
 	// The SQL already carries the viewer's exclusions, so the in-process
@@ -106,11 +107,7 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 	// The page runs in the requested direction: DatePlayed descends from the
 	// most recent play, ascending from the least recent.
 	desc := q.Desc
-	readTotal := total
-	if cappedTotal {
-		readTotal = maxPlayedEpisodeBatches * playedEpisodeBatch
-	}
-	_, want := paging.Bounds(min(readTotal, maxPlayedEpisodeBatches*playedEpisodeBatch), offset, q.Limit)
+	_, want := paging.Bounds(min(total, maxPlayedEpisodeBatches*playedEpisodeBatch), offset, q.Limit)
 	kept := make([]core.Title, 0, min(want, playedEpisodeBatch))
 	// The played set already comes from the viewer's watch state, so the
 	// per-item watched re-check here would read state again for nothing.
@@ -147,9 +144,6 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 		}
 	}
 	items := paging.Slice(kept, offset, q.Limit)
-	if cappedTotal && len(items) == q.Limit {
-		total = max(total, offset+len(items)+1)
-	}
 	if q.NoTotal {
 		total = offset + len(items)
 	}
