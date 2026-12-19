@@ -42,7 +42,7 @@ func (c *sqlitePoolConnector) Connect(ctx context.Context) (driver.Conn, error) 
 	// the connection's TEMP schema, which would wipe anything a setup
 	// installed during Open.
 	if !c.readOnly {
-		sc.sessionReady = runSQLiteSessionSetups(ctx, sc.inner)
+		sc.setupSession(ctx)
 	}
 	return sc, nil
 }

@@ -37,7 +37,7 @@ func (d *stmtDriver) Open(name string) (driver.Conn, error) {
 		return nil, err
 	}
 	// A new connection may be used before its first ResetSession.
-	conn.sessionReady = runSQLiteSessionSetups(context.Background(), conn.inner)
+	conn.setupSession(context.Background())
 	return conn, nil
 }
 
@@ -92,9 +92,19 @@ type stmtConn struct {
 	// sessionReady records that the registered SQLite session setups
 	// have installed their connection-local state on inner.
 	sessionReady bool
+	// work is the commit work whose setup has run on this connection, and
+	// watched the tables whose statements can queue it. txOpen is set while
+	// a write transaction is open, whose commit runs the work; working
+	// while the work itself runs.
+	work    []*SQLiteCommitWork
+	watched []string
+	txOpen  bool
+	working bool
+	probe   [1]driver.Value
 }
 
 func (c *stmtConn) endTx() {
+	c.txOpen = false
 	if c.inTx {
 		c.inTx = false
 		c.gate.release()
@@ -104,7 +114,8 @@ func (c *stmtConn) endTx() {
 // admitWrite takes the gate for one statement outside a transaction. The
 // returned release must be called when the statement is done.
 func (c *stmtConn) admitWrite(ctx context.Context, kind statementKind) (func(), error) {
-	if c.gate == nil || c.inTx || kind&sqliteWriter == 0 || ctx.Value(checkpointFenceKey{}) == c.gate {
+	// Commit work runs under the gate its statement or transaction holds.
+	if c.gate == nil || c.inTx || c.working || kind&sqliteWriter == 0 || ctx.Value(checkpointFenceKey{}) == c.gate {
 		return func() {}, nil
 	}
 	if err := c.gate.acquire(ctx); err != nil {
@@ -356,15 +367,17 @@ func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 			rec.beganWrite()
 		}
 	}
-	if !gated {
-		return tx, err
-	}
 	if err != nil {
-		c.gate.release()
+		if gated {
+			c.gate.release()
+		}
 		return nil, err
 	}
-	c.inTx = true
-	return gatedTx{Tx: tx, conn: c}, nil
+	if opts.ReadOnly {
+		return tx, nil
+	}
+	c.inTx, c.txOpen = gated, true
+	return gatedTx{Tx: tx, conn: c, ctx: ctx}, nil
 }
 
 func (c *stmtConn) ResetSession(ctx context.Context) error {
@@ -374,7 +387,7 @@ func (c *stmtConn) ResetSession(ctx context.Context) error {
 		}
 	}
 	if !c.readOnlyPool && !c.sessionReady {
-		c.sessionReady = runSQLiteSessionSetups(ctx, c.inner)
+		c.setupSession(ctx)
 	}
 	return nil
 }
@@ -472,6 +485,21 @@ func (s stmtHold) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 		return nil, err
 	}
 	defer release()
+	if s.owner.queuesWork(kind, s.query) {
+		finish, err := s.owner.beginWork(ctx, s.query)
+		if err != nil {
+			return nil, err
+		}
+		res, err := s.execRecorded(ctx, args)
+		if err = finish(err); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+	return s.execRecorded(ctx, args)
+}
+
+func (s stmtHold) execRecorded(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	rec := recorderFrom(ctx)
 	signal := slowSignalsEnabled(ctx)
 	if rec == nil && !signal {
@@ -504,21 +532,33 @@ func (s stmtHold) exec(ctx context.Context, args []driver.NamedValue) (driver.Re
 
 func (s stmtHold) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	kind := classifySQL(s.query, false)
-	gated := s.owner.gate != nil && !s.owner.inTx && kind&sqliteWriter != 0
+	gated := s.owner.gate != nil && !s.owner.inTx && !s.owner.working && kind&sqliteWriter != 0
 	release, err := s.owner.admitWrite(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
+	// A writing query (INSERT ... RETURNING) outside a transaction shares
+	// a savepoint with the commit work it queues, until its rows close.
+	var finish func(error) error
+	if s.owner.queuesWork(kind, s.query) {
+		if finish, err = s.owner.beginWork(ctx, s.query); err != nil {
+			release()
+			return nil, s.owner.observeIO(err)
+		}
+	}
 	rows, err := s.queryRows(ctx, args)
 	if err != nil {
+		if finish != nil {
+			err = finish(err)
+		}
 		release()
 		return nil, s.owner.observeIO(err)
 	}
 	if s.owner.gate != nil {
 		rows = ioRows{rowsExtras: rowsExtras{rows}, observe: s.owner.observeIO}
 	}
-	if gated {
-		return &gatedRows{rowsExtras: rowsExtras{rows}, release: release}, nil
+	if gated || finish != nil {
+		return &gatedRows{rowsExtras: rowsExtras{rows}, release: release, finish: finish}, nil
 	}
 	return rows, nil
 }

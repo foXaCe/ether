@@ -207,6 +207,9 @@ func vacuumIncremental(ctx context.Context, db *sql.DB, until time.Time) error {
 	if err := conn.Raw(func(dc any) error {
 		if c, ok := dc.(*stmtConn); ok {
 			gate = c.gate
+			// Changing temp_store drops the TEMP schema, and the commit
+			// work's queue tables with it.
+			c.dropSession()
 		}
 		return nil
 	}); err != nil {
@@ -223,7 +226,7 @@ func vacuumIncremental(ctx context.Context, db *sql.DB, until time.Time) error {
 		// this connection serves another caller.
 		_ = conn.Raw(func(dc any) error {
 			if sc, ok := dc.(*stmtConn); ok {
-				sc.sessionReady = false
+				sc.dropSession()
 			}
 			return nil
 		})
