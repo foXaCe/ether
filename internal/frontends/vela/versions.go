@@ -517,8 +517,9 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 			label = pickLabel // cold slot: nothing picked yet
 		case !pickListed(listed, autoIdx):
 			// Catalogue menus give Auto's pick no row of its own; name it
-			// as Auto's pick rather than hide it.
-			label = "Auto · " + pickLabel
+			// as Auto's pick rather than hide it. A cut menu already names
+			// Auto in the pick's label (formatVersionItem).
+			label = "Auto · " + strings.TrimPrefix(pickLabel, "Auto · ")
 		}
 		if selectedID == autoID && playingLabel != "" {
 			// Auto is playing: its facts are the release it plays now,

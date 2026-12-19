@@ -70,16 +70,14 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 		}
 		if labels {
 			versions = s.presentResolvedAuto(ctx, req, versions)
-			if req.Client.Protocol == "plex" {
-				for j := range versions {
-					v := &versions[j]
-					if v.Release.ID != "" && !strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix) {
-						v.Availability, v.AvailabilityNote = s.promotePlexVaultAvailability(req, v.Release, v.Availability, v.AvailabilityNote)
-					}
+			for j := range versions {
+				v := &versions[j]
+				if v.Release.ID != "" && !strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix) {
+					v.Availability, v.AvailabilityNote = s.promoteVaultAvailability(req, v.Release, v.Availability, v.AvailabilityNote)
 				}
-				if !s.resolverCfg().OneVersionPerResolution {
-					versions = dedupeVersionSlots(versions, true)
-				}
+			}
+			if positionalMenu(req) && !s.resolverCfg().OneVersionPerResolution {
+				versions = dedupeVersionSlots(versions, true)
 			}
 			versions = labelEditionAuto(versions, positionalMenu(req))
 		} else {
@@ -156,7 +154,7 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 		if core.ColdDetail(ctx, req.Title.Key) {
 			entry, found := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title)))
 			searchWarm := found && entry.completeForVersionSlots()
-			saved := s.savedPlexVersionSources(ctx, req)
+			saved := s.savedVersionSources(ctx, req)
 			if len(saved) > 0 || !fresh || len(versions) == 0 || versions[0].Release.ID == versions[0].ID {
 				// The already-cached search or a native local file can supply tracks
 				// before a background version snapshot exists. Plugin ranking remains
@@ -165,7 +163,7 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 				for _, r := range s.nativeLocalFilesFor(ctx, req) {
 					results = withRelease(results, r)
 				}
-				if req.Client.Protocol == "plex" && !req.Client.Download {
+				if !req.Client.Download {
 					results = s.withVaultVersionSources(ctx, req.Title, results)
 				}
 				// A remembered or played source can be ranked even if the
@@ -215,13 +213,11 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 			v := &versions[j]
 			if v.Release.Protocol == core.ProtocolTorrent || v.DiscFormat != "" {
 				v.Availability, v.AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, v.Release, false, true)
-			} else if req.Client.Protocol == "plex" {
-				v.Availability, v.AvailabilityNote = s.promotePlexVaultAvailability(req, v.Release, v.Availability, v.AvailabilityNote)
+			} else {
+				v.Availability, v.AvailabilityNote = s.promoteVaultAvailability(req, v.Release, v.Availability, v.AvailabilityNote)
 			}
 		}
-		if req.Client.Protocol == "plex" {
-			s.refreshSlotProbes(versions)
-		}
+		s.refreshSlotProbes(versions)
 		refreshCachedAudio(req.Title, versions)
 		return versions, nil
 	}
@@ -568,7 +564,7 @@ func (s *Service) evalVersionSlots(ctx context.Context, req core.ResolveRequest,
 			results = append(live, novelReleases(live, results)...)
 			partialLive = true
 		}
-		if (req.Client.Protocol == "vela" || req.Client.Protocol == "plex") && !req.Client.Download {
+		if !req.Client.Download {
 			// A local playback hit can leave indexer discovery cold or partial.
 			// Keep verified Usenet copies selectable from their vault records.
 			results = s.withVaultVersionSources(ctx, req.Title, results)
@@ -589,13 +585,17 @@ func (s *Service) evalVersionSlots(ctx context.Context, req core.ResolveRequest,
 func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveRequest, limit int, labels bool, results []core.Release, searchWarm bool) ([]core.ReleaseVariant, error) {
 	var saved []core.Release
 	if labels {
-		saved = s.savedPlexVersionSources(ctx, req)
+		saved = s.savedVersionSources(ctx, req)
 	}
 	return s.versionSlotsWithSavedResults(ctx, req, limit, labels, results, saved, searchWarm)
 }
 
-func (s *Service) savedPlexVersionSources(ctx context.Context, req core.ResolveRequest) []core.Release {
-	if s.savedVersionCandidates == nil || req.Title == nil || req.Client.Protocol != "plex" ||
+// savedVersionSources reads the title's saved release evidence (verified or
+// provider-cached copies) for a version menu. Every client that lists
+// versions reads it: the menu's rows must not depend on which app asks while
+// the title's search is cold.
+func (s *Service) savedVersionSources(ctx context.Context, req core.ResolveRequest) []core.Release {
+	if s.savedVersionCandidates == nil || req.Title == nil ||
 		req.Client.Download || req.StepAside || ctx.Err() != nil ||
 		(req.Title.Key.Kind() != core.KindMovie && req.Title.Key.Kind() != core.KindEpisode) {
 		return nil
@@ -819,7 +819,7 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 				v.Availability, v.AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, r, placeholder, searchWarm)
 			}
 			if !placeholder {
-				v.Availability, v.AvailabilityNote = s.promotePlexVaultAvailability(req, r, v.Availability, v.AvailabilityNote)
+				v.Availability, v.AvailabilityNote = s.promoteVaultAvailability(req, r, v.Availability, v.AvailabilityNote)
 			}
 		}
 		return v
@@ -915,8 +915,10 @@ func variantAvailabilityRank(a core.VersionAvailability) int {
 	}
 }
 
-func (s *Service) promotePlexVaultAvailability(req core.ResolveRequest, rel core.Release, availability core.VersionAvailability, note string) (core.VersionAvailability, string) {
-	if req.Client.Protocol == "plex" && availability == core.VersionFetch &&
+// promoteVaultAvailability reports a verified Usenet copy held in the vault
+// as cached, for every client that lists it.
+func (s *Service) promoteVaultAvailability(req core.ResolveRequest, rel core.Release, availability core.VersionAvailability, note string) (core.VersionAvailability, string) {
+	if availability == core.VersionFetch &&
 		rel.Protocol == core.ProtocolUsenet && vault.KeyOf(rel) != "" &&
 		req.Title != nil && !s.VersionSourceUnavailable(req.Title.Key, rel) {
 		return core.VersionCached, ""

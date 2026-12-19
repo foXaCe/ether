@@ -25,8 +25,13 @@ func menuEdition(rel core.Release) string {
 // kept from an earlier list. Such a menu never folds a row into Auto: Auto
 // moves with the ranking, the viewer's remembered pick and the last Auto
 // play, so every row behind it would move with it.
+//
+// Vela names a version by a handle, not a position, but lists the same rows:
+// each configured row and each cut names the same file on Plex and on Vela,
+// filled from the same anchor, so a viewer who moves between the two apps
+// sees one list of versions.
 func positionalMenu(req core.ResolveRequest) bool {
-	return req.Client.Protocol == "plex"
+	return req.Client.Protocol == "plex" || req.Client.Protocol == "vela"
 }
 
 // withEditionVersions uses the ranked lists already assembled for this menu.
