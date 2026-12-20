@@ -349,6 +349,7 @@ var tierUntouchedTables = []string{
 	"collections_title_refs", "collections_watch_order",
 	// Release counts refer to collection IDs and timestamps.
 	"collections_release_lock", "collections_release_projection", "collections_release_totals",
+	"collections_scope_projection", "collections_scope_totals",
 	// Derived FTS index of collection names from collections_specs.
 	"collections_search_ascii", "collections_search_ascii_",
 	"provider_speed_results",
