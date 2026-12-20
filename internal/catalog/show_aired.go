@@ -230,6 +230,17 @@ func showAiredBackfill(ctx context.Context, tx *sql.Tx, cursor string, pg bool) 
 	return strconv.FormatInt(last, 10), n < page, nil
 }
 
+// showAiredInstalled reports whether the migration created the table.
+func showAiredInstalled(ctx context.Context, tx *sql.Tx, d store.Dialect) (bool, error) {
+	query := `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_show_aired')`
+	if d == store.Postgres {
+		query = `SELECT to_regclass('catalog_show_aired') IS NOT NULL`
+	}
+	var installed bool
+	err := tx.QueryRowContext(ctx, query).Scan(&installed)
+	return installed, err
+}
+
 func rebuildShowAired(ctx context.Context, tx *sql.Tx) error {
 	for _, q := range []string{
 		"DELETE FROM catalog_show_aired_pending",

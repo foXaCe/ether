@@ -177,11 +177,18 @@ func rebuildLibraryCounts(ctx context.Context, db *sql.DB, includePersonRank boo
 	if err := rebuildEpisodeLibraryCount(ctx, tx); err != nil {
 		return err
 	}
+	if installed, err := showAiredInstalled(ctx, tx, store.DialectOf(db)); err != nil {
+		return err
+	} else if installed {
+		if err := rebuildShowAired(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if err := rebuildFacetIDs(ctx, tx); err != nil {
 		return err
 	}
 	sqlite := store.DialectOf(db) == store.SQLite
-	if err := rebuildFranchiseTally(ctx, tx, sqlite); err != nil {
+	if err := rebuildFranchiseTally(ctx, tx, sqlite, !sqlite); err != nil {
 		return err
 	}
 	if sqlite && includePersonRank {

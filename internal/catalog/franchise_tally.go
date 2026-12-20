@@ -171,15 +171,18 @@ CREATE TRIGGER catalog_franchises_collection_name_trg AFTER INSERT OR UPDATE OF 
 	store.RegisterRestore("catalog_franchises", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			if store.RestoreDialect(ctx) == store.Postgres {
-				return store.RebuildPostgresRestoreTables(ctx, tx, tables,
-					"TRUNCATE "+strings.Join(tables, ","), franchiseBackfill, franchiseCountsBackfill)
+				if err := store.RebuildPostgresRestoreTables(ctx, tx, tables,
+					"TRUNCATE "+strings.Join(tables, ","), franchiseBackfill, franchiseCountsBackfill); err != nil {
+					return err
+				}
+				return rebuildFranchiseKnown(ctx, tx, true)
 			}
-			return rebuildFranchiseTally(ctx, tx, false)
+			return rebuildFranchiseTally(ctx, tx, false, false)
 		}, nil
 	}, tables...)
 }
 
-func rebuildFranchiseTally(ctx context.Context, db execer, rebuildFTS bool) error {
+func rebuildFranchiseTally(ctx context.Context, db execer, rebuildFTS, pg bool) error {
 	for _, q := range []string{
 		`DELETE FROM catalog_franchises`,
 		`DELETE FROM catalog_franchise_counts_delta`,
@@ -198,7 +201,7 @@ func rebuildFranchiseTally(ctx context.Context, db execer, rebuildFTS bool) erro
 			return err
 		}
 	}
-	return nil
+	return rebuildFranchiseKnown(ctx, db, pg)
 }
 
 // FranchiseTotal returns the number of franchises with at least two browsable
@@ -830,8 +833,15 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 	)`
 	var total int
 	if exactTotal {
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f`+where, args...).Scan(&total); err != nil {
+		counted, ok, err := c.franchiseFilteredTotal(ctx, f, memberWhere, args)
+		if err != nil {
 			return nil, 0, err
+		}
+		total = counted
+		if !ok {
+			if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f`+where, args...).Scan(&total); err != nil {
+				return nil, 0, err
+			}
 		}
 	}
 	// The page and its visible member counts are one statement, and it runs

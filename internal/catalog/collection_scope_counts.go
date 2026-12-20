@@ -436,29 +436,15 @@ func (c *Catalog) collectionScopeFor(ctx context.Context, typ core.MediaType, f 
 		}
 	}
 	shapeFilter := f
-	shapeFilter.StepAsideProtocol, shapeFilter.StepAsideRevision, shapeFilter.StepAsideSessionKeys = "", 0, nil
 	if aired {
 		shapeFilter.GateShowAired = false
 	}
-	shape, ok := c.tallyShape(shapeFilter)
-	if !ok || shape.ranked || shape.genre != "" || shape.country != "" || shape.studioNames != "" ||
-		shape.years || shape.yearSet != nil || shape.first != nil || len(shape.types) != 1 || shape.types[0] != string(typ) {
+	unsettled, unsettledArgs, ok := c.plainTallyUnsettled(shapeFilter, f, typ)
+	if !ok {
 		return scope, false, nil
 	}
 	scope.memberType = string(typ)
-	scope.unsettled, scope.unsettledArgs = c.tallyUnsettled(shape, f)
-	if f.StepAsideProtocol != "" {
-		scope.unsettled += ` UNION ALL SELECT key FROM media_server_hidden WHERE protocol=?`
-		scope.unsettledArgs = append(scope.unsettledArgs, f.StepAsideProtocol)
-	}
-	if c.playbackPins.Load() != nil {
-		pins := c.pinSnapshot()
-		for _, keys := range [][]int64{pins.keys, pins.shows} {
-			if len(keys) > 0 {
-				scope.unsettled += " UNION ALL SELECT key FROM catalog_titles WHERE key IN (" + joinInts(keys) + ")"
-			}
-		}
-	}
+	scope.unsettled, scope.unsettledArgs = unsettled, unsettledArgs
 	if aired {
 		scope.memberType = "aired_show"
 		// The gate reads its own premiere window for series released
@@ -523,4 +509,33 @@ func (c *Catalog) collectionScopeExceptionCandidates(ctx context.Context, owner 
 		UNION ALL SELECT cm.spec_id FROM collections_members cm WHERE cm.key IN (` + scope.unsettled + `)`
 	args := []any{owner, owner, string(typ), owner, string(typ), now}
 	return query, append(args, scope.unsettledArgs...), true, nil
+}
+
+// plainTallyUnsettled reports the titles of typ whose admission by f's
+// predicate can differ from their catalogue tally membership, when
+// shapeFilter is the tally's plain shape of typ (no facet or rating
+// dimension): catalogue tallyUnsettled, the titles a media server stepped
+// aside from, and playback pins. Outside those titles, f admits exactly the
+// tally members.
+func (c *Catalog) plainTallyUnsettled(shapeFilter, f core.Filter, typ core.MediaType) (string, []any, bool) {
+	shapeFilter.StepAsideProtocol, shapeFilter.StepAsideRevision, shapeFilter.StepAsideSessionKeys = "", 0, nil
+	shape, ok := c.tallyShape(shapeFilter)
+	if !ok || shape.ranked || shape.genre != "" || shape.country != "" || shape.studioNames != "" ||
+		shape.years || shape.yearSet != nil || shape.first != nil || len(shape.types) != 1 || shape.types[0] != string(typ) {
+		return "", nil, false
+	}
+	unsettled, unsettledArgs := c.tallyUnsettled(shape, f)
+	if f.StepAsideProtocol != "" {
+		unsettled += ` UNION ALL SELECT key FROM media_server_hidden WHERE protocol=?`
+		unsettledArgs = append(unsettledArgs, f.StepAsideProtocol)
+	}
+	if c.playbackPins.Load() != nil {
+		pins := c.pinSnapshot()
+		for _, keys := range [][]int64{pins.keys, pins.shows} {
+			if len(keys) > 0 {
+				unsettled += " UNION ALL SELECT key FROM catalog_titles WHERE key IN (" + joinInts(keys) + ")"
+			}
+		}
+	}
+	return unsettled, unsettledArgs, true
 }
