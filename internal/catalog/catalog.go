@@ -387,9 +387,14 @@ type Catalog struct {
 	// abortedWrites counts catalogue transactions PostgreSQL aborted and
 	// retryCatalogWrite ran again (a deadlock, a serialization failure or
 	// a raced insert).
-	abortedWrites       atomic.Int64
-	evidenceGen         atomic.Uint64
-	plannerStatsWake    chan struct{}
+	abortedWrites    atomic.Int64
+	evidenceGen      atomic.Uint64
+	plannerStatsWake chan struct{}
+	// tallyFoldRuns counts the tally fold's write passes, and
+	// tallyFoldPassed, when a test sets it, runs after every pass of the
+	// fold loop.
+	tallyFoldRuns       atomic.Int64
+	tallyFoldPassed     func()
 	plannerStatsRows    atomic.Uint64
 	sortTitleDemand     chan struct{}
 	sortTitleDemandOnce sync.Once
@@ -704,6 +709,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		stale = 24 * time.Hour
 	}
 	c := &Catalog{db: db, cfg: cfg, cfgVersion: &configVersion{}, log: log, plannerStatsWake: make(chan struct{}, 1), sortTitleDemand: make(chan struct{}),
+		writeGen:   catalogueWriteGeneration{folds: make(chan struct{}, 1)},
 		staleAfter: stale, listTTL: 15 * time.Minute, yearGap: 100 * time.Millisecond, yearAhead: make(chan core.RatingKey, 256),
 		genres: map[string]map[int]string{}, listCache: map[string]listEntry{},
 		titleCache: map[core.RatingKey]cachedStoredTitle{}, countCache: map[string]cachedCount{},
