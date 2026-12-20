@@ -1,12 +1,14 @@
 package vela
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -152,6 +154,9 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 	refresh := false
 	joined := false
 	request := r
+	// Each attempt that is thrown away names the input that moved, so a
+	// bootstrap_changed answer says what kept changing.
+	var stale []string
 	for attempt := 0; attempt < bootstrapAttempts && request.Context().Err() == nil; attempt++ {
 		// A rejected visit's authorization and catalogue reads must not
 		// survive into the replacement visit.
@@ -172,6 +177,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		spoilerFree, err := i.viewerSpoilerFree(r.Context(), v)
 		if err != nil {
 			if retryBootstrap(err) {
+				stale = append(stale, "spoiler-free")
 				refresh = true
 				continue
 			}
@@ -189,6 +195,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		if hasRevision {
 			before, cacheable, err = source.HomeRevision(r.Context(), v)
 			if retryBootstrap(err) {
+				stale = append(stale, "home-revision")
 				refresh = true
 				continue
 			}
@@ -293,6 +300,10 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		// without caching it under a revision it may not reflect.
 		revisionMoved := false
 		refreshRows := retryBootstrap(buildErr)
+		reason := ""
+		if refreshRows {
+			reason = "assembly"
+		}
 		// Validate with fresh request reads, independent from assembly and
 		// previous attempts. Share those reads across the revision and rows.
 		finalCtx := bootstrapReadContext(request.Context())
@@ -303,23 +314,29 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				buildErr = revisionErr
 			} else if sfErr != nil {
 				buildErr = sfErr
-			} else if !available || freshness != i.bootstrapFreshness() || screensGeneration != i.screensGeneration() || afterSpoilerFree != spoilerFree || i.plexHomeSwitchAllowed(v) != plexHomeSwitchAllowed {
-				buildErr = frontend.ErrRowViewStale
+			} else if changed := bootstrapInputsChanged(available, freshness, i.bootstrapFreshness(), screensGeneration != i.screensGeneration(), afterSpoilerFree != spoilerFree, i.plexHomeSwitchAllowed(v) != plexHomeSwitchAllowed); changed != "" {
+				buildErr, reason = frontend.ErrRowViewStale, changed
 			} else if before != after {
 				revisionMoved = before.Listing != "" && before.Listing == after.Listing && before.Policy == after.Policy
 				if !revisionMoved {
-					buildErr = frontend.ErrRowViewStale
+					buildErr, reason = frontend.ErrRowViewStale, homeRevisionChange(before, after)
 				}
 			}
 		}
 		if buildErr == nil {
 			buildErr = i.validateBootstrapRows(finalCtx, lease.rows, lease.expires)
 			refreshRows = retryBootstrap(buildErr)
+			if refreshRows {
+				reason = "rows"
+			}
 		}
 		until, checks := expiry.Until(), expiry.DeliveryChecks()
 		lease.partial = lease.partial || pendingWork.Load() || expiry.Partial()
-		if buildErr == nil && temporalCacheable && (!responseexpiry.Valid(until, i.host.BrowseClock()) || !checks.Valid(finalCtx)) {
-			buildErr = frontend.ErrRowViewStale
+		if buildErr == nil && temporalCacheable && !responseexpiry.Valid(until, i.host.BrowseClock()) {
+			buildErr, reason = frontend.ErrRowViewStale, "expired"
+			refreshRows = true
+		} else if buildErr == nil && temporalCacheable && !checks.Valid(finalCtx) {
+			buildErr, reason = frontend.ErrRowViewStale, "row-evidence"
 			refreshRows = true
 		}
 		if pending != nil {
@@ -361,6 +378,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			stale = append(stale, cmp.Or(reason, "assembly"))
 			refresh = refresh || refreshRows
 			continue
 		}
@@ -382,7 +400,57 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, request)
 		return
 	}
+	slog.WarnContext(r.Context(), "Vela Home changed while it was being built", "attempts", bootstrapAttempts, "changed", strings.Join(stale, ","))
 	fail(w, &bootstrapChangedError{}, r)
+}
+
+// bootstrapInputsChanged names the inputs that moved between the start and
+// the end of an assembly, or returns "" when none did.
+func bootstrapInputsChanged(available bool, before, after frontend.PageFreshness, screens, spoilerFree, plexHomeSwitch bool) string {
+	var changed []string
+	if !available {
+		changed = append(changed, "home-revision")
+	}
+	for _, field := range []struct {
+		name          string
+		before, after uint64
+	}{
+		{"availability", before.Availability, after.Availability},
+		{"config", before.Config, after.Config},
+		{"layout", before.Layout, after.Layout},
+		{"grants", before.Grants, after.Grants},
+		{"accounts", before.Accounts, after.Accounts},
+		{"safety", before.Safety, after.Safety},
+		{"libraries", before.Libraries, after.Libraries},
+		{"images", before.Images, after.Images},
+		{"screens-freshness", before.Screens, after.Screens},
+	} {
+		if field.before != field.after {
+			changed = append(changed, field.name)
+		}
+	}
+	if screens {
+		changed = append(changed, "screens")
+	}
+	if spoilerFree {
+		changed = append(changed, "spoiler-free")
+	}
+	if plexHomeSwitch {
+		changed = append(changed, "plex-home-switch")
+	}
+	return strings.Join(changed, "+")
+}
+
+// homeRevisionChange names the part of the viewer's Home revision that moved.
+func homeRevisionChange(before, after frontend.HomeRevision) string {
+	switch {
+	case before.Policy != after.Policy:
+		return "home-policy"
+	case before.Listing != after.Listing:
+		return "home-listing"
+	default:
+		return "home-revision"
+	}
 }
 
 func (e *bootstrapEntry) bytes() int {
