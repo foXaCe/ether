@@ -172,7 +172,10 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	// An export page holds partial titles (ListRows) and is read once per
 	// export: it neither serves from nor fills the page cache.
 	listRows := q.ListRows != nil && q.Sort == core.SortKey
-	pageCacheable := cacheable && !liveLabels && !listRows && len(q.SortTerms) == 0
+	// A page read while series counts are deferred (DeferSearchShowCounts)
+	// lacks them until the caller completes the page; it never fills the cache.
+	deferredCounts := ctx.Value(searchShowCountsKey{}) != nil
+	pageCacheable := cacheable && !liveLabels && !listRows && len(q.SortTerms) == 0 && !deferredCounts
 	// A ranking window (core.WithRankingCandidates) reads its titles
 	// partial and caches that page apart, under rkey; a full page serves it.
 	var rank *rankProjection
