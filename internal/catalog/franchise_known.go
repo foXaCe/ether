@@ -240,7 +240,20 @@ func rebuildFranchiseKnown(ctx context.Context, db execer, pg bool) error {
 	if err := q.QueryRowContext(ctx, query).Scan(&exists); err != nil || !exists {
 		return err
 	}
-	_, err := db.ExecContext(ctx, franchiseKnownRefresh("1=1"))
+	// A restore or fixture rebuild owns the whole projection. Read the
+	// members once, rather than asking the planner to run two correlated
+	// subqueries for every franchise in the bulk rebuild.
+	_, err := db.ExecContext(ctx, `WITH members AS MATERIALIZED (
+ SELECT t.collection_id,COUNT(*) AS n FROM catalog_titles t
+ WHERE `+franchiseMember("t")+` AND t.release_known=1 AND `+tallySettledSQL("t.")+` GROUP BY t.collection_id
+), deltas AS MATERIALIZED (
+ SELECT collection_id,SUM(d) AS n FROM catalog_franchise_known_delta GROUP BY collection_id
+)
+UPDATE catalog_franchises AS target SET known_count=COALESCE(m.n,0)-COALESCE(d.n,0)
+FROM catalog_franchises f
+LEFT JOIN members m ON m.collection_id=f.collection_id
+LEFT JOIN deltas d ON d.collection_id=f.collection_id
+WHERE target.collection_id=f.collection_id`)
 	return err
 }
 
