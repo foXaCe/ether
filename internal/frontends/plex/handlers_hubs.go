@@ -902,7 +902,9 @@ func (s *Server) preloadHubRows(ctx context.Context, pr *Request, hubs []fronten
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
-	if pre, ok := s.catalog().(frontend.StoredTitlePreloader); ok && len(hubs) > 1 {
+	// Read every shelf's stored titles in one batch, however many shelves
+	// the page has, so a single-shelf page costs what a multi-shelf one does.
+	if pre, ok := s.catalog().(frontend.StoredTitlePreloader); ok {
 		var keys []frontend.RatingKey
 		for _, h := range hubs {
 			for _, t := range h.Items {
@@ -911,7 +913,7 @@ func (s *Server) preloadHubRows(ctx context.Context, pr *Request, hubs []fronten
 				}
 			}
 		}
-		if len(keys) > 1 {
+		if len(keys) > 0 {
 			pre.PreloadStored(ctx, keys)
 		}
 	}
@@ -950,16 +952,10 @@ func (s *Server) renderHubs(ctx context.Context, pr *Request, hubs []frontend.Hu
 			break
 		}
 		refStart, finishStart := len(slots.refs), len(slots.finish)
-		// A stalled version read on one shelf must leave time to paint its
-		// siblings and finish the version IDs of already painted shelves.
-		budget := optionalPlexReadBudget / 2
-		if deadline, ok := ctx.Deadline(); ok {
-			budget = min(budget, time.Until(deadline)/2)
-		}
-		rowCtx, cancel := context.WithTimeout(ctx, budget)
-		row := page.paint(rowCtx)
-		rowErr := rowCtx.Err()
-		cancel()
+		// Every shelf paints with the request's own context: a slow read
+		// shows as a slow response, never as a shelf that silently vanished.
+		row := page.paint(ctx)
+		rowErr := ctx.Err()
 		if err := pr.versionErr; err != nil {
 			pr.versionErr = nil
 			s.warnRelatedRender(ctx, err)
