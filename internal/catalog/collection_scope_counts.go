@@ -439,12 +439,17 @@ func (c *Catalog) collectionScopeFor(ctx context.Context, typ core.MediaType, f 
 	if aired {
 		scope.memberType = "aired_show"
 		// The gate reads its own premiere window for series released
-		// within it, and a series that airs within the hour (or later)
-		// may already pass it at the request's clock.
-		airedCutoff := min(now, gateNowTS(f, now)) - int64(time.Hour/time.Second)
-		scope.unsettled += ` UNION ALL SELECT key FROM catalog_titles WHERE type='show' AND released_ts>?
-		UNION ALL SELECT key FROM catalog_show_aired WHERE aired_at>?`
-		scope.unsettledArgs = append(scope.unsettledArgs, f.ShowGateCutoff, airedCutoff)
+		// within it, and a series that airs within the hour either side
+		// of the request's clocks may pass it at one and not the other.
+		// A series airing later fails the gate, and its collection's
+		// aired instant is still to come: the two agree, and the range is
+		// bounded on both sides.
+		hour := int64(time.Hour / time.Second)
+		gNow := gateNowTS(f, now)
+		airedCutoff, clock := min(now, gNow)-hour, max(now, gNow)+hour
+		scope.unsettled += ` UNION ALL SELECT key FROM catalog_titles WHERE type='show' AND released_ts>? AND released_ts<=?
+		UNION ALL SELECT key FROM catalog_show_aired WHERE aired_at>? AND aired_at<=?`
+		scope.unsettledArgs = append(scope.unsettledArgs, f.ShowGateCutoff, clock, airedCutoff, clock)
 	}
 	scope.at = "p." + scope.memberType + "_at"
 	return scope, true, nil

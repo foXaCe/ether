@@ -245,8 +245,11 @@ func showAiredInstalled(ctx context.Context, tx *sql.Tx, d store.Dialect) (bool,
 func rebuildShowAired(ctx context.Context, tx *sql.Tx) error {
 	for _, q := range []string{
 		"DELETE FROM catalog_show_aired_pending",
-		"DELETE FROM catalog_show_aired",
-		"INSERT INTO catalog_show_aired(key,aired_at) SELECT key,aired_at FROM catalog_show_aired_source",
+		// Only the rows that change are written: the aired stage
+		// (tally_unaired.go) restages each series whose row changes.
+		"DELETE FROM catalog_show_aired WHERE NOT EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=catalog_show_aired.key AND t.type='show')",
+		`INSERT INTO catalog_show_aired(key,aired_at) SELECT key,aired_at FROM catalog_show_aired_source WHERE true
+ ON CONFLICT(key) DO UPDATE SET aired_at=excluded.aired_at WHERE catalog_show_aired.aired_at IS DISTINCT FROM excluded.aired_at`,
 	} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
 			return err
