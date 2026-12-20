@@ -17,7 +17,15 @@ func (s *Service) ReleaseChoices(ctx context.Context, req core.ResolveRequest, l
 		return nil, nil
 	}
 	sreq := s.cachedSearchRequest(t)
-	results, _ := s.peekSearchCacheFor(sreq)
+	var results []core.Release
+	entry, found := s.searchEntryFor(sreq)
+	if found {
+		results = slices.Clone(entry.results)
+	}
+	// known reports that the title's release set is known: its search has
+	// completed. A Plex list then ranks every member (MenuRank); before
+	// that only the members that lead the order whatever the search finds.
+	known := found && entry.completeForVersionSlots()
 	var searchErr error
 	// Keep the previous results when a partial search or an unavailable
 	// indexer does not return them again.
@@ -31,30 +39,67 @@ func (s *Service) ReleaseChoices(ctx context.Context, req core.ResolveRequest, l
 		if searchErr == nil {
 			sreq = query
 			results = append(fresh, novelReleases(fresh, results)...)
+			known = true
 		}
 		s.observeReleaseSearch(context.WithValue(ctx, requestBookkeepingKey{}, true), t, results)
 	}
 	results = s.withVaultVersionSources(ctx, t, results)
+	// members is the title's release set for a positional (Plex) list:
+	// the completed search (with vault copies), the owner's pin and local
+	// files, never the viewer's history.
+	members := map[string]bool{}
+	if known {
+		for _, r := range results {
+			members[r.ID] = true
+		}
+	}
+	// The owner's pin, the viewer's remembered pick and the release being
+	// resumed are always offered, and a bounded version list always lists
+	// them (AlwaysListed): a pick the viewer made or is resuming must not
+	// drop out because other copies became ready.
+	var kept []core.Release
+	pinID := ""
 	if pin, ok := s.PinFor(t.Key); ok {
 		results = withRelease(results, pin.Release)
+		kept = append(kept, pin.Release)
+		members[pin.Release.ID], pinID = true, pin.Release.ID
+	}
+	if vc := s.viewerTitleChoiceForResolve(req, nil); vc != nil {
+		results = withRelease(results, vc.Release)
+		kept = append(kept, vc.Release)
 	}
 	if played, ok := s.playedReleaseForSlots(req); ok {
 		results = withRelease(results, played)
+		kept = append(kept, played)
 	}
 	results = s.menuLocalFiles(ctx, req, results)
+	for _, r := range results {
+		if isNativeLocalFile(r) {
+			members[r.ID] = true
+		}
+	}
 	if len(results) == 0 {
 		return nil, searchErr
 	}
-	choices, err := s.rankReleaseChoices(ctx, req, sreq, results)
+	choices, err := s.rankReleaseChoicesWithMembers(ctx, req, sreq, results, members, pinID, known)
 	published := make([]core.Release, 0, len(choices))
-	for _, choice := range choices {
+	for i, choice := range choices {
 		published = append(published, choice.Release)
+		choices[i].AlwaysListed = slices.ContainsFunc(kept, func(r core.Release) bool { return sameReleaseFile(r, choice.Release) })
 	}
 	s.rememberReleases(t, published)
 	return choices, err
 }
 
 func (s *Service) rankReleaseChoices(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, results []core.Release) ([]core.ReleaseVariant, error) {
+	return s.rankReleaseChoicesWithMembers(ctx, req, sreq, results, nil, "", false)
+}
+
+// rankReleaseChoicesWithMembers ranks the choices ready copies first, for
+// the release list, and numbers each member of the title's release set by
+// its place in the positional menu's stable order (MenuRank), for a Plex
+// version list. known marks a fully known set.
+func (s *Service) rankReleaseChoicesWithMembers(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, results []core.Release, members map[string]bool, pinID string, known bool) ([]core.ReleaseVariant, error) {
 	if len(results) == 0 {
 		return nil, nil
 	}
@@ -67,6 +112,13 @@ func (s *Service) rankReleaseChoices(ctx context.Context, req core.ResolveReques
 	}
 	wanted := wantedAudio(dec.profile, req.User, s.catalogLanguage())
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
+	var memberCands []candidate
+	for _, c := range clearIdentityVariants(ranked) {
+		if members[c.rel.ID] {
+			memberCands = append(memberCands, c)
+		}
+	}
+	menuRanks := stableMenuRanks(dec.profile, pinID, memberCands)
 	var ready, other []core.ReleaseVariant
 	ids := make([]string, 0, len(ranked))
 	for _, candidate := range ranked {
@@ -95,7 +147,8 @@ func (s *Service) rankReleaseChoices(ctx context.Context, req core.ResolveReques
 			availability, note = core.VersionCached, ""
 		}
 		v := core.ReleaseVariant{ID: rel.ID, Label: releaseparse.VersionLabel(rel, rel.Size),
-			Edition: rel.Info.Edition, Release: rel, Info: info, Availability: availability, AvailabilityNote: note}
+			Edition: rel.Info.Edition, Release: rel, Info: info, Availability: availability, AvailabilityNote: note,
+			MenuRank: menuRanks[stableFileIdentity(rel)], MenuKnown: known, MenuRanked: true}
 		if availability == core.VersionInstant || availability == core.VersionCached {
 			ready = append(ready, v)
 		} else {
