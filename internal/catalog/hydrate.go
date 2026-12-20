@@ -47,15 +47,22 @@ func (c *Catalog) hydrate(ctx context.Context, refreshKey string, wait time.Dura
 
 // hydrateValue is hydrate for a fetch whose result every waiter shares.
 func (c *Catalog) hydrateValue(ctx context.Context, refreshKey string, wait time.Duration, fetch func(context.Context) (any, error)) (any, error) {
+	untilAnswered := false
 	if budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget); ok && wait > 0 {
-		wait = min(wait, time.Duration(budget.remaining.Load()))
-		if wait > 0 {
-			start := time.Now()
-			defer func() { budget.remaining.Add(-int64(time.Since(start))) }()
+		if budget.untilAnswered {
+			// The request waits for the source's answer itself; only its
+			// own end (a closed client, a newer keystroke) stops the wait.
+			untilAnswered = true
+		} else {
+			wait = min(wait, time.Duration(budget.remaining.Load()))
+			if wait > 0 {
+				start := time.Now()
+				defer func() { budget.remaining.Add(-int64(time.Since(start))) }()
+			}
 		}
 	}
 	var deadline <-chan time.Time
-	if wait > 0 {
+	if wait > 0 && !untilAnswered {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		deadline = timer.C
@@ -196,6 +203,12 @@ func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block b
 	if c.hydrationRefused(refreshKey) {
 		return nil
 	}
+	if b, ok := ctx.Value(waitBudgetKey{}).(*waitBudget); ok && b.untilAnswered {
+		// Only the waiting request waits for the answer. Reads nested in
+		// the refresh keep their usual bounds: one holding this slot while
+		// it waits indefinitely for another could exhaust every slot.
+		ctx = context.WithValue(ctx, waitBudgetKey{}, struct{}{})
+	}
 	c.hydrateMu.Lock()
 	for {
 		if h := c.hydrating[refreshKey]; h != nil {
@@ -286,8 +299,13 @@ func (c *Catalog) signalHydrationChangeLocked() {
 	}
 }
 
-// waitBudget is what is left of one request's time to wait on TMDB.
-type waitBudget struct{ remaining atomic.Int64 }
+// waitBudget is what is left of one request's time to wait on TMDB, or,
+// with untilAnswered, a request that waits for TMDB's answer however long
+// it takes (WithProviderAnswerWait).
+type waitBudget struct {
+	remaining     atomic.Int64
+	untilAnswered bool
+}
 
 type waitBudgetKey struct{}
 
@@ -460,12 +478,22 @@ func (c *Catalog) BackgroundBusy() int {
 	return len(c.hydrating) + len(c.seasonLoading) + len(c.coldSeasonLoads) + len(c.orderedSeasonLoads)
 }
 
+// WithProviderAnswerWait makes reads under ctx that would wait on TMDB at all
+// wait for its answer, instead of racing it against a clock. A title search
+// the local catalogue cannot answer uses it: TMDB's reply is the result, so
+// whether the viewer sees the title must not depend on how busy the server
+// or TMDB is. The request's own end (a closed client, a newer keystroke)
+// still stops the wait, and the lookup carries on for the next search.
+func WithProviderAnswerWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, waitBudgetKey{}, &waitBudget{untilAnswered: true})
+}
+
 // noReadWait reports an explicit local-response policy. Hydrations may still
 // run in the bounded detached pool, but neither remote results nor a first
 // in-memory search index build should hold the response.
 func noReadWait(ctx context.Context) bool {
 	b, ok := ctx.Value(waitBudgetKey{}).(*waitBudget)
-	return ok && b.remaining.Load() <= 0
+	return ok && !b.untilAnswered && b.remaining.Load() <= 0
 }
 
 // Orchestrators use their own small, on-demand allowance: holding a hydration

@@ -221,9 +221,10 @@ func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core
 	}
 	coldCtx := ctx
 	if core.ColdSearch(ctx) && c.TMDBConfigured() {
-		// Share the allowance across provider search, an exact release
-		// check and any retry for a trailing year.
-		coldCtx = WithReadWaitBudget(core.WithoutLocalResponse(ctx), 75*time.Millisecond)
+		// The provider search, an exact release check and any retry for
+		// a trailing year wait for TMDB's answers: on a cold miss they
+		// are the result.
+		coldCtx = WithProviderAnswerWait(core.WithoutLocalResponse(ctx))
 	} else if core.ExplicitSearch(ctx) && !c.TMDBConfigured() {
 		// A query with a trailing year can take two passes. Both share
 		// the same provider allowance.
@@ -306,6 +307,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	sq := parseSearchQuery(query)
 	matchName := TitleNameMatcher(query)
 	tmdbLookupStarted := false
+	// awaitedTMDB: the local catalogue did not answer, so the search waited
+	// for TMDB's answer and its exact-film release check waits as well.
+	awaitedTMDB := false
 	externalID, personID := false, false
 	rankedRoots := false
 	finish := func(items []core.Title) ([]core.Title, error) {
@@ -319,7 +323,13 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			}
 		} else if !unfiltered {
 			if !tmdbLookupStarted && !externalID {
-				c.checkExactSearchMovieHomeRelease(providerCtx, sq, items)
+				checkCtx := providerCtx
+				if awaitedTMDB {
+					// The search waited for TMDB's answer; its release
+					// check waits for the named film's details the same way.
+					checkCtx = WithProviderAnswerWait(core.WithoutLocalResponse(ctx))
+				}
+				c.checkExactSearchMovieHomeRelease(checkCtx, sq, items)
 			}
 			var remote []core.Title
 			for _, item := range items {
@@ -617,7 +627,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		language := c.config().Language
 		key := fmt.Sprintf("explicit-title:%t%t:%s:%q", wantMovie, wantTV, language, strings.ToLower(query))
 		go func() {
-			items, started := c.cachedExplicitTMDBSearch(ctx, key, 250*time.Millisecond, func(work context.Context) ([]core.Title, error) {
+			// Wait for TMDB's answer: a search the local catalogue does not
+			// answer below reads it. One it does answer leaves the lookup
+			// running for the next search.
+			items, started := c.awaitExplicitTMDBSearch(ctx, key, func(work context.Context) ([]core.Title, error) {
 				return c.fetchTitleSearch(work, query, wantMovie, wantTV, limit, 1)
 			})
 			ch <- discoveryResult{items, started}
@@ -963,21 +976,25 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			select {
 			case hit := <-discovery:
 				remote = hit.items
-				tmdbLookupStarted = hit.started
+				tmdbLookupStarted, awaitedTMDB = false, true
 			case <-ctx.Done():
 				core.SearchPendingFrom(ctx).Mark()
 			}
 		}
 	} else if explicitTMDB && tmdbReady {
-		wait := time.Duration(0)
-		if !tailAnswered && !slices.ContainsFunc(out, func(t core.Title) bool { return t.SearchScore >= searchConfident }) {
-			wait = explicitTMDBSearchWait
-		}
-		if wait > 0 || !core.SearchLocalOnly(ctx) {
+		// A search the local catalogue does not answer waits for TMDB's.
+		await := !tailAnswered && !slices.ContainsFunc(out, func(t core.Title) bool { return t.SearchScore >= searchConfident })
+		if await || !core.SearchLocalOnly(ctx) {
 			key := fmt.Sprintf("explicit-title:%s:%s:%q", kinds, language, strings.ToLower(query))
-			remote, tmdbLookupStarted = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
+			lookup := func(work context.Context) ([]core.Title, error) {
 				return c.fetchTitleSearch(work, query, wantMovie, wantTV, limit, 1)
-			})
+			}
+			if await {
+				remote, _ = c.awaitExplicitTMDBSearch(ctx, key, lookup)
+				tmdbLookupStarted, awaitedTMDB = false, true
+			} else {
+				remote, tmdbLookupStarted = c.cachedExplicitTMDBSearch(ctx, key, 0, lookup)
+			}
 		}
 	}
 	if core.SearchLocalOnly(ctx) {

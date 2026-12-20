@@ -305,7 +305,9 @@ func (c *Catalog) checkExactSearchMovieHomeRelease(ctx context.Context, q search
 // dates, and a slow local commit must not hide a released movie.
 func (c *Catalog) hydrateSearchMovieDetails(ctx context.Context, key string, id int64) error {
 	budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget)
-	if !ok {
+	if !ok || budget.untilAnswered {
+		// A search waiting for TMDB's answer (WithProviderAnswerWait) waits
+		// here until the details are stored and the gate can read them.
 		return c.hydrate(ctx, key, searchRemoteWait, func(ctx context.Context) error {
 			return c.fetchMovieDetails(ctx, id)
 		})

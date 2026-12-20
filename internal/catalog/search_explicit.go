@@ -26,6 +26,19 @@ func boundedExplicitTMDB(ctx context.Context) bool {
 }
 
 func (c *Catalog) cachedExplicitTMDBSearch(ctx context.Context, key string, wait time.Duration, fetch func(context.Context) ([]core.Title, error)) ([]core.Title, bool) {
+	return c.explicitTMDBSearch(ctx, key, WithReadWaitBudget(core.WithoutLocalResponse(ctx), wait), wait, fetch)
+}
+
+// awaitExplicitTMDBSearch is cachedExplicitTMDBSearch for a title search the
+// local catalogue does not answer: it returns TMDB's reply, however long TMDB
+// or a busy server takes, rather than racing it against a clock. The lookup's
+// own explicitTMDBSearchWait still ends a TMDB that does not answer at all,
+// and the request's end (a closed client, a newer keystroke) ends the wait.
+func (c *Catalog) awaitExplicitTMDBSearch(ctx context.Context, key string, fetch func(context.Context) ([]core.Title, error)) ([]core.Title, bool) {
+	return c.explicitTMDBSearch(ctx, key, WithProviderAnswerWait(core.WithoutLocalResponse(ctx)), explicitTMDBSearchWait, fetch)
+}
+
+func (c *Catalog) explicitTMDBSearch(ctx context.Context, key string, work context.Context, wait time.Duration, fetch func(context.Context) ([]core.Title, error)) ([]core.Title, bool) {
 	if hits, ok := c.remoteSearches.get(key, c.now()); ok {
 		return hits, false
 	}
@@ -40,7 +53,6 @@ func (c *Catalog) cachedExplicitTMDBSearch(ctx context.Context, key string, wait
 	if c.refreshMissed(key) {
 		return nil, false
 	}
-	work := WithReadWaitBudget(core.WithoutLocalResponse(ctx), wait)
 	got, err := c.hydrateValue(work, key, wait, func(ctx context.Context) (any, error) {
 		if hits, ok := c.remoteSearches.get(key, c.now()); ok {
 			return hits, nil
