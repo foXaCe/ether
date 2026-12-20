@@ -373,6 +373,27 @@ func (c *Catalog) cachedStoredEntry(key core.RatingKey, gen uint64, minute int64
 	return cp, true
 }
 
+// cachedStoredBatch returns every key from the shared cache, or nothing when
+// any key is missing or from another generation or minute.
+func (c *Catalog) cachedStoredBatch(keys []core.RatingKey, gen uint64, minute int64) (map[core.RatingKey]storedTitle, bool) {
+	out := make(map[core.RatingKey]storedTitle, len(keys))
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	for _, key := range keys {
+		if !cacheStoredTitle(key.Kind()) {
+			return nil, false
+		}
+		ent, ok := c.titleCache[key]
+		if !ok || ent.gen != gen || ent.minute != minute {
+			return nil, false
+		}
+		cp := ent.st
+		cp.t = cloneTitle(ent.st.t)
+		out[key] = cp
+	}
+	return out, true
+}
+
 func (c *Catalog) cachedStored(key core.RatingKey, gen uint64, minute int64) (core.Title, bool) {
 	st, ok := c.cachedStoredEntry(key, gen, minute)
 	if !ok {

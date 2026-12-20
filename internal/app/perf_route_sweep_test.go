@@ -655,6 +655,10 @@ func newRouteSweepWorker(ctx context.Context, opts Options, replica routeSweepRe
 			// availability is checked every 30 seconds in the same way.
 			current.livetv.ExpireSourceCache()
 			current.livetv.ExpireAppAvailability()
+			// Setup requests can hydrate the whole small page by chance.
+			// Measure every cold route from the same empty title cache, as
+			// the gate's cold Home samples do.
+			current.catalog.ClearTitleSnapshots()
 		},
 		IssueWebCode: func(ctx context.Context, viewerID int64) (string, error) {
 			grants, err := identity.NewGrants(current.db, current.users, time.Hour, nil, current.cfg)
