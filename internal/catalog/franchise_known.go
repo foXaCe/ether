@@ -198,13 +198,25 @@ func (c *Catalog) franchiseFilteredTotal(ctx context.Context, f core.Filter, mem
 	if err != nil {
 		return 0, false, err
 	}
+	// The franchises holding a re-checked title, found from those titles:
+	// each is looked up by key, never by scanning the franchise members.
+	// PostgreSQL would otherwise hash both sides, so the lookups are
+	// fenced LATERAL subqueries there.
+	touched := `(SELECT DISTINCT x.collection_id FROM (` + unsettled + `) u
+		CROSS JOIN catalog_titles x ON x.key=u.key WHERE x.collection_id>0) c
+		CROSS JOIN catalog_franchises f ON f.collection_id=c.collection_id WHERE f.member_count>=2`
+	if store.DialectOf(c.db) == store.Postgres {
+		touched = `(SELECT DISTINCT x.collection_id FROM (` + unsettled + `) u
+		CROSS JOIN LATERAL (SELECT t.collection_id FROM catalog_titles t WHERE t.key=u.key AND t.collection_id>0 OFFSET 0) x) c
+		CROSS JOIN LATERAL (SELECT f.collection_id,f.known_count FROM catalog_franchises f
+			WHERE f.collection_id=c.collection_id AND f.member_count>=2 OFFSET 0) f`
+	}
 	var correction int
-	query := `SELECT (SELECT COUNT(*) FROM catalog_franchises WHERE member_count>=2 AND known_count=0)
+	query := `SELECT (SELECT COUNT(*) FROM catalog_franchises` + c.indexedBy("catalog_franchises_unknown") + ` WHERE member_count>=2 AND known_count=0)
 	- COALESCE((SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM catalog_titles t` + c.indexedBy("catalog_franchise_member_order") + `
 			WHERE t.collection_id>0 AND t.collection_id=f.collection_id AND (` + memberWhere + `) LIMIT 1 OFFSET 0) THEN 1 ELSE 0 END
 		- CASE WHEN f.known_count>0 THEN 1 ELSE 0 END)
-		FROM catalog_franchises f
-		WHERE f.member_count>=2 AND f.collection_id IN (SELECT collection_id FROM catalog_titles WHERE collection_id>0 AND key IN (` + unsettled + `))),0)`
+		FROM ` + touched + `),0)`
 	all := append(append([]any(nil), args...), unsettledArgs...)
 	if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, all, &correction); err != nil {
 		return 0, false, err
