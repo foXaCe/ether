@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -55,20 +54,10 @@ func pgClusterNew(t *testing.T) func(name string, tweak func(*Options)) *Postgre
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { base.Close() })
-	var schema string
-	if err := base.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
+	dsn := store.TestPostgresURL(base)
 	return func(name string, tweak func(*Options)) *Postgres {
 		t.Helper()
-		db, err := sql.Open(store.PostgresDriverName, u.String())
+		db, err := sql.Open(store.PostgresDriverName, dsn)
 		if err != nil {
 			t.Fatal(err)
 		}

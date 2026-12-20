@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"slices"
 	"sync"
@@ -152,16 +151,9 @@ func TestBudgetsAcrossNodesPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { schemaDB.Close() })
-	var schema string
-	if err := schemaDB.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
-	u, _ := url.Parse(raw)
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
+	dsn := store.TestPostgresURL(schemaDB)
 	node := func(id string) (*App, *cluster.Postgres) {
-		db, err := sql.Open(store.PostgresDriverName, u.String())
+		db, err := sql.Open(store.PostgresDriverName, dsn)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -41,18 +41,13 @@ func runOutage(t *testing.T, raw, mode string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { direct.Close() })
-	var schema string
-	if err := direct.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
-	u, _ := url.Parse(raw)
+	u, _ := url.Parse(store.TestPostgresURL(direct))
 	proxy, err := store.NewTestProxy(u.Host)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { proxy.Close() })
 	q := u.Query()
-	q.Set("search_path", schema)
 	q.Set("connect_timeout", "2")
 	u.RawQuery = q.Encode()
 	pu, _ := proxy.URL(u.String())

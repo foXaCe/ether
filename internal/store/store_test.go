@@ -134,22 +134,14 @@ func TestPostgresLastInsertIDIsAnError(t *testing.T) {
 }
 
 func TestPostgresConcurrentMigrateOnce(t *testing.T) {
-	u := pgURL(t)
+	pgURL(t)
 	ctx := context.Background()
-	db := OpenTest(t) // creates and migrates a schema
-	var schema string
-	if err := db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
+	db := OpenTest(t) // creates and migrates a database
 	// Forget the migrations so several "nodes" race to apply them again.
 	if _, err := db.ExecContext(ctx, `DROP TABLE storetest_queue, storetest_child, storetest_links, storetest_settings; DELETE FROM schema_migrations WHERE component='storetest'`); err != nil {
 		t.Fatal(err)
 	}
-	sep := "?"
-	if strings.Contains(u, "?") {
-		sep = "&"
-	}
-	nodeURL := u + sep + "search_path=" + schema
+	nodeURL := TestPostgresURL(db)
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
 	for i := range errs {
@@ -182,18 +174,40 @@ func TestPostgresTestSchemaDroppedOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var schema string
-	if err := db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+	var database, schema string
+	if err := db.QueryRowContext(ctx, `SELECT current_database(), current_schema()`).Scan(&database, &schema); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(schema, testSchemaPrefix) {
-		t.Fatalf("schema = %q", schema)
+	if !strings.HasPrefix(database, testDatabasePrefix) || schema != testCloneSchema {
+		t.Fatalf("database %q, schema %q", database, schema)
+	}
+	// The copy is migrated, as the template was.
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE component='storetest'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("storetest migrations %d, err=%v", n, err)
 	}
 	db.Close()
 	probe := OpenTest(t)
+	if err := probe.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_database WHERE datname=?`, database).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("database %s still present (n=%d, err=%v)", database, n, err)
+	}
+}
+
+// Two test databases share nothing: a row written in one is not in the
+// other, though both are copies of one template.
+func TestPostgresTestDatabasesIsolated(t *testing.T) {
+	pgURL(t)
+	ctx := context.Background()
+	a, b := OpenTest(t), OpenTest(t)
+	if _, err := a.ExecContext(ctx, `UPDATE storetest_settings SET note='only a' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
 	var n int
-	if err := probe.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_namespace WHERE nspname=?`, schema).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("schema %s still present (n=%d, err=%v)", schema, n, err)
+	if err := b.QueryRowContext(ctx, `SELECT COUNT(*) FROM storetest_settings WHERE note='only a'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("row leaked into a second test database (n=%d, err=%v)", n, err)
+	}
+	if TestPostgresURL(a) == TestPostgresURL(b) {
+		t.Fatal("two test databases share a URL")
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -33,20 +32,9 @@ func TestOwnerResetRecoversExistingPlexOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	var db *sql.DB
-	if rawURL := os.Getenv(store.TestPostgresEnv); rawURL != "" {
+	if os.Getenv(store.TestPostgresEnv) != "" {
 		db = store.OpenTest(t)
-		var schema string
-		if err := db.QueryRowContext(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
-			t.Fatal(err)
-		}
-		dbURL, err := url.Parse(rawURL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		query := dbURL.Query()
-		query.Set("search_path", schema)
-		dbURL.RawQuery = query.Encode()
-		t.Setenv(config.DatabaseURLEnv, dbURL.String())
+		t.Setenv(config.DatabaseURLEnv, store.TestPostgresURL(db))
 	} else {
 		db, err = store.Open(ctx, dir)
 		if err != nil {

@@ -80,12 +80,8 @@ func TestAssetMoveOutUpgrade(t *testing.T) {
 		if err = store.Migrate(context.Background(), db); err != nil {
 			t.Fatal("upgrade:", err)
 		}
-		var schema string
-		if err = db.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil {
-			t.Fatal(err)
-		}
 		before := pgBytes(t, db)
-		moveOutWithCrash(t, db, "postgres:"+url+"&search_path="+schema, filepath.Join(t.TempDir(), "assets"), want)
+		moveOutWithCrash(t, db, "postgres:"+store.TestPostgresURL(db), filepath.Join(t.TempDir(), "assets"), want)
 		t.Logf("postgres: %d MB of reels; onair_assets %d MB before the move, %d MB after (autovacuum reuses the rest)", total, before>>20, pgBytes(t, db)>>20)
 	})
 	t.Run("cluster", func(t *testing.T) {

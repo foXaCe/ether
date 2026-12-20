@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -129,18 +128,7 @@ func TestClusterWiringPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { schemaDB.Close() })
-	var schema string
-	if err := schemaDB.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
-	t.Setenv(config.DatabaseURLEnv, u.String())
+	t.Setenv(config.DatabaseURLEnv, store.TestPostgresURL(schemaDB))
 
 	dir := t.TempDir()
 	cfg, err := config.Open(dir)

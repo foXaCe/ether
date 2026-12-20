@@ -72,20 +72,13 @@ func TestOpenWithRetryThroughProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer schemaDB.Close()
-	var schema string
-	if err := schemaDB.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
-	u, _ := url.Parse(raw)
+	u, _ := url.Parse(TestPostgresURL(schemaDB))
 	proxy, err := NewTestProxy(u.Host)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer proxy.Close()
 	proxy.Cut()
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
 	pu, _ := proxy.URL(u.String())
 	var attempts atomic.Int32
 	go func() {

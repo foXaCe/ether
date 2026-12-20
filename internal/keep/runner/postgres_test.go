@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -33,15 +32,10 @@ func pgNodes(t *testing.T) func(name string) (*cluster.Postgres, *sql.DB) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { base.Close() })
-	var schema string
-	check(t, base.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema))
-	u := must(url.Parse(raw))
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
+	dsn := store.TestPostgresURL(base)
 	return func(name string) (*cluster.Postgres, *sql.DB) {
 		t.Helper()
-		db := must(sql.Open(store.PostgresDriverName, u.String()))
+		db := must(sql.Open(store.PostgresDriverName, dsn))
 		db.SetMaxOpenConns(4)
 		p := must(cluster.NewPostgres(cluster.Options{
 			DB:                db,

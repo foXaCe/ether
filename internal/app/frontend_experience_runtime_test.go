@@ -3,14 +3,14 @@ package app
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -355,18 +355,7 @@ func TestPersonImageBatchStopsWhenViewerLosesTitleAccess(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { schemaDB.Close() })
-		var schema string
-		if err := schemaDB.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
-			t.Fatal(err)
-		}
-		u, err := url.Parse(raw)
-		if err != nil {
-			t.Fatal("invalid test database URL")
-		}
-		q := u.Query()
-		q.Set("search_path", schema)
-		u.RawQuery = q.Encode()
-		t.Setenv(config.DatabaseURLEnv, u.String())
+		t.Setenv(config.DatabaseURLEnv, store.TestPostgresURL(schemaDB))
 		wantDialect = store.Postgres
 	}
 	a := setupTestApp(t, true)

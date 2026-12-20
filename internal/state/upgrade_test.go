@@ -470,6 +470,11 @@ func openUpgradePostgres(t *testing.T, raw string) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// pg_trgm must not belong to this schema (see InstallTestPostgresExtensions).
+	if err := store.InstallTestPostgresExtensions(ctx, raw); err != nil {
+		admin.Close(ctx)
+		t.Fatal(err)
+	}
 	ident := pgx.Identifier{schema}.Sanitize()
 	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+ident); err != nil {
 		admin.Close(ctx)

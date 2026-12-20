@@ -35,6 +35,10 @@ func clusterSchemaURL(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { admin.Close() })
+	// pg_trgm must not belong to this schema (see InstallTestPostgresExtensions).
+	if err := store.InstallTestPostgresExtensions(context.Background(), base); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
 		t.Fatal(err)
 	}

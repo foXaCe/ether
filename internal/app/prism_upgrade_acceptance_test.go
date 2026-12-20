@@ -810,6 +810,10 @@ func newPostgresSchema(t *testing.T, dsn string) *sql.DB {
 	}
 	t.Cleanup(func() { admin.Close() })
 	ctx := context.Background()
+	// pg_trgm must not belong to this schema (see InstallTestPostgresExtensions).
+	if err := store.InstallTestPostgresExtensions(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
 		t.Fatal(err)
 	}
