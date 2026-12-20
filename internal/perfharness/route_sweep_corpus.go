@@ -182,6 +182,13 @@ func sweepContractSteps(client Client) []Step {
 			"/libraries/{movieLibrary}/items?limit=24&sort=title&direction=asc",
 			"/collections/{velaCollection}?limit=1", "/collections/{velaPageCollection}/page?row={velaCollectionRow}",
 		}
+		// The page where each library's authored collections end and its
+		// trailing sections (Year in Review, then franchises for movies)
+		// begin, found by sweepVelaCollectionsWalk at both scales.
+		steps = append(steps,
+			Step{Name: "library movies collections last page", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={velaMovieCollectionsLast}"},
+			Step{Name: "library shows collections last page", Class: classBrowse, Path: "/libraries/{seriesLibrary}/collections?limit=100&cursor={velaSeriesCollectionsLast}"},
+		)
 	}
 
 	for _, path := range paths {
