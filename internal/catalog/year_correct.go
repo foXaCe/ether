@@ -275,27 +275,36 @@ func movieYearMightDiffer(t core.Title) bool {
 	return m >= time.January && m <= time.March
 }
 
-// kickMovieYears coalesces detail reads before checking which legacy
-// movie rows can benefit from a provider refresh.
+// kickMovieYears checks which on-screen legacy movie rows can benefit from a
+// provider refresh. Each kick is read on its own, in arrival order, so the
+// reads a page causes do not depend on how its title loads interleave. A
+// key is read once per content generation: a year fetch it starts writes
+// the row, which begins a new generation.
 func (c *Catalog) kickMovieYears(items []core.Title) {
-	if c == nil {
-		return
-	}
-	var keys []any
-	for _, t := range items {
-		if movieYearMightDiffer(t) {
-			keys = append(keys, int64(t.Key))
-		}
-	}
-	if len(keys) == 0 || c.yearPaused() {
+	if c == nil || c.yearPaused() {
 		// TMDB is unavailable or has no key: a fetch would fail at once.
 		// The correction loop resumes the backlog after the pause.
 		return
 	}
 	c.yearKickMu.Lock()
-	if len(c.yearKickKeys) < yearKickBacklog {
-		c.yearKickKeys = append(c.yearKickKeys, keys...)
+	if gen := c.ContentGeneration(); c.yearSeen == nil || c.yearSeenGen != gen || len(c.yearSeen) >= yearSeenLimit {
+		c.yearSeen, c.yearSeenGen = map[core.RatingKey]struct{}{}, gen
 	}
+	var keys []any
+	if c.yearKickQueued < yearKickBacklog {
+		for _, t := range items {
+			if _, seen := c.yearSeen[t.Key]; !seen && movieYearMightDiffer(t) {
+				c.yearSeen[t.Key] = struct{}{}
+				keys = append(keys, int64(t.Key))
+			}
+		}
+	}
+	if len(keys) == 0 {
+		c.yearKickMu.Unlock()
+		return
+	}
+	c.yearKickBatches = append(c.yearKickBatches, keys)
+	c.yearKickQueued += len(keys)
 	if c.yearKickBusy || !c.beginBackground() {
 		c.yearKickMu.Unlock()
 		return
@@ -306,16 +315,21 @@ func (c *Catalog) kickMovieYears(items []core.Title) {
 		defer c.background.Done()
 		for {
 			c.yearKickMu.Lock()
-			batch := c.yearKickKeys
-			c.yearKickKeys = nil
-			if len(batch) == 0 {
+			if len(c.yearKickBatches) == 0 {
 				c.yearKickBusy = false
 				c.yearKickMu.Unlock()
 				return
 			}
+			batch := c.yearKickBatches[0]
+			c.yearKickBatches[0] = nil
+			c.yearKickBatches = c.yearKickBatches[1:]
+			c.yearKickQueued -= len(batch)
 			c.yearKickMu.Unlock()
 			for start := 0; start < len(batch); start += 500 {
-				c.checkMovieYears(batch[start:min(start+500, len(batch))])
+				part := batch[start:min(start+500, len(batch))]
+				if !c.checkMovieYears(part) {
+					c.forgetYearsSeen(part)
+				}
 			}
 		}
 	}()
@@ -325,16 +339,29 @@ func (c *Catalog) kickMovieYears(items []core.Title) {
 // past it can be checked when the title is opened again.
 const yearKickBacklog = 4000
 
+// yearSeenLimit bounds the keys remembered for one content generation; the
+// set starts over when it fills.
+const yearSeenLimit = 8192
+
+// forgetYearsSeen lets a key whose read failed be checked again.
+func (c *Catalog) forgetYearsSeen(keys []any) {
+	c.yearKickMu.Lock()
+	defer c.yearKickMu.Unlock()
+	for _, key := range keys {
+		delete(c.yearSeen, core.RatingKey(key.(int64)))
+	}
+}
+
 // checkMovieYears starts or queues a year fetch for keys whose stored
 // movie year may be a premiere-date year.
-func (c *Catalog) checkMovieYears(keys []any) {
+func (c *Catalog) checkMovieYears(keys []any) bool {
 	// Only the key is a predicate: with type or year_source in the
 	// WHERE clause SQLite's planner may walk a type index (every movie)
 	// instead of seeking the page's keys. The rest is decided here.
 	ctx := perftrace.WithOrigin(context.Background(), "catalogue year correction")
 	rows, err := c.db.QueryContext(ctx, `SELECT key, type, year_source, detail, released_ts FROM catalog_titles WHERE key IN (`+placeholders(len(keys))+`)`, keys...)
 	if err != nil {
-		return
+		return false
 	}
 	var pending []core.RatingKey
 	for rows.Next() {
@@ -345,12 +372,14 @@ func (c *Catalog) checkMovieYears(keys []any) {
 			pending = append(pending, core.RatingKey(key))
 		}
 	}
+	ok := rows.Err() == nil
 	rows.Close()
 	for _, key := range pending {
 		if c.yearAhead == nil || c.yearInflightN.Load() >= yearFetchSlots || !c.startYearFetch(ctx, key) {
 			c.enqueueMovieYear(key)
 		}
 	}
+	return ok
 }
 
 func (c *Catalog) yearPaused() bool {

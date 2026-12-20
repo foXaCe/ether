@@ -365,11 +365,15 @@ type Catalog struct {
 	yearInflight   sync.Map
 	yearInflightN  atomic.Int32
 	yearPauseUntil atomic.Int64
-	// kickMovieYears coalesces on-screen keys for one reader goroutine.
-	yearKickMu   sync.Mutex
-	yearKickKeys []any
-	yearKickBusy bool
-	syncYears    [2]int // 0,0 = 1800..now+2 (the /discover walk's date range)
+	// kickMovieYears queues each kick's unread keys for one reader
+	// goroutine; yearSeen holds the keys read in this content generation.
+	yearKickMu      sync.Mutex
+	yearKickBatches [][]any
+	yearKickQueued  int
+	yearKickBusy    bool
+	yearSeen        map[core.RatingKey]struct{}
+	yearSeenGen     uint64
+	syncYears       [2]int // 0,0 = 1800..now+2 (the /discover walk's date range)
 
 	// exports is TMDB's daily ID export source (sync_export.go); nil syncs
 	// from /discover alone.
