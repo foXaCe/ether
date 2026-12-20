@@ -111,6 +111,44 @@ const SweepAnchorMovie = 101
 
 var fixtureGenres = []string{"Action", "Adventure", "Animation", "Comedy", "Crime", "Documentary", "Drama", "Family", "Fantasy", "History", "Horror", "Music", "Mystery", "Romance", "Science Fiction", "Thriller", "War", "Western", "TV Movie"}
 
+// The sweep searches for "star" (route_sweep.go), whose match set grows
+// with the library: one generated name in fifty starts with Star. Titles
+// and people named exactly Star rank above every generated match, so a
+// fixed set of them makes each search source's first page the same at both
+// sweep sizes: SweepSearchResults movies (half of them local files), shows
+// (half with local episodes), episodes of one series, and people, all in
+// the window both sizes share. The rest of the match set still grows.
+const (
+	sweepSearchTitle = "Star"
+	// SweepSearchResults is how many of each kind are named Star.
+	SweepSearchResults = 24
+	// SweepSearchLocalMovieStride and SweepSearchLocalShowStride match the
+	// sweep's local files fixture: it files movies whose TMDB ID is a
+	// multiple of the first and series whose TMDB ID is one of the second.
+	SweepSearchLocalMovieStride = 250
+	SweepSearchLocalShowStride  = 64
+	// sweepSearchShowTMDB is the generated series TMDB ID offset.
+	sweepSearchShowTMDB = 70000
+	// sweepSearchEpisodeShow is the series whose first episodes are named Star.
+	sweepSearchEpisodeShow = 2
+)
+
+// sweepSearchMovie reports whether generated movie i is one of the sweep's
+// Star movies: alternately one the local files fixture files and the
+// movie after it.
+func sweepSearchMovie(i int) bool {
+	n, r := i/SweepSearchLocalMovieStride, i%SweepSearchLocalMovieStride
+	return (r == 0 || r == 1) && n >= 1 && n <= SweepSearchResults/2
+}
+
+// sweepSearchShow reports whether generated series i is one of the sweep's
+// Star series, alternately one with local episodes and the next.
+func sweepSearchShow(i int) bool {
+	local := SweepSearchLocalShowStride - sweepSearchShowTMDB%SweepSearchLocalShowStride
+	n, r := (i-local)/SweepSearchLocalShowStride, (i-local)%SweepSearchLocalShowStride
+	return i >= local && (r == 0 || r == 1) && n < SweepSearchResults/2
+}
+
 var fixtureWords = []string{"Star", "Night", "River", "Empire", "Shadow", "Garden", "Signal", "Harbor", "Winter", "Glass", "Echo", "Stone", "Summer", "Silver", "Iron", "Paper", "Ghost", "Ocean", "Crown", "Wild"}
 
 // Generate fills an empty, migrated database with a synthetic library and
@@ -674,6 +712,9 @@ func (g *generator) titles(s Scale) error {
 			sh.Cast, sh.Directors, sh.Writers, sh.Crew, sh.CrowdRecs = 8, 1, 2, 2, 12
 			title = "Aaa Sweep Feature"
 		}
+		if sweep && i <= commonMovies && sweepSearchMovie(i) {
+			title = sweepSearchTitle
+		}
 		// Both gate scales need a full second Recently Added page, including
 		// for the PG viewer. These movies reached digital just before the
 		// fixture clock, in the same order in both libraries.
@@ -753,6 +794,9 @@ func (g *generator) titles(s Scale) error {
 			// pages at both sizes while the term's match set still grows.
 			title = fixtureWords[0] + " " + title
 		}
+		if sweep && i <= commonShows && sweepSearchShow(i) {
+			title = sweepSearchTitle
+		}
 		rel := g.released()
 		sh := g.shape(core.TypeShow)
 		sortTitle, added := window(title, rel.Unix(), i, commonShows)
@@ -785,6 +829,9 @@ func (g *generator) titles(s Scale) error {
 			for ep := 1; opened && ep <= s.EpisodesPerSeason; ep++ {
 				ekey := core.EpisodeKey(id, season, ep)
 				etitle := fmt.Sprintf("Episode %d", ep)
+				if sweep && i == sweepSearchEpisodeShow && (season-1)*s.EpisodesPerSeason+ep <= SweepSearchResults {
+					etitle = sweepSearchTitle
+				}
 				episodeAdded := day.Unix()
 				if sweep {
 					ordinal := (i-1)*leaves + (season-1)*s.EpisodesPerSeason + ep

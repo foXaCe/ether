@@ -1454,8 +1454,8 @@ func seedRouteSweepApp(ctx context.Context, a *App, viewers []perfharness.Viewer
 // Local files scale with the library: one owned movie in every 250 and every
 // episode of one show in every 64, the same share at each size.
 const (
-	routeSweepLocalMovieStride = 250
-	routeSweepLocalShowStride  = 64
+	routeSweepLocalMovieStride = perfharness.SweepSearchLocalMovieStride
+	routeSweepLocalShowStride  = perfharness.SweepSearchLocalShowStride
 )
 
 // seedRouteSweepLocalFiles adds a Local folders library whose files the
@@ -1512,7 +1512,9 @@ func seedRouteSweepLocalFiles(ctx context.Context, a *App, dir string) error {
 		if n%5 == 0 {
 			unreleased = append(unreleased, key)
 		}
-		add(fmt.Sprintf("Movies/%s (%d)/%s (%d).mkv", title, year, title, year), localmedia.Proposal{
+		// The TMDB ID keeps the sweep's Star search results, one title
+		// shared by several movies and series, in folders of their own.
+		add(fmt.Sprintf("Movies/%s (%d) {tmdb-%d}/%s (%d).mkv", title, year, tmdb, title, year), localmedia.Proposal{
 			Kind: "movie", Candidates: []localmedia.Candidate{{TMDB: tmdb, Title: title, Year: year, Kind: "movie"}},
 		})
 	}
@@ -1533,7 +1535,7 @@ func seedRouteSweepLocalFiles(ctx context.Context, a *App, dir string) error {
 			rows.Close()
 			return err
 		}
-		add(fmt.Sprintf("Shows/%s/Season %02d/%s S%02dE%02d.mkv", title, season, title, season, episode), localmedia.Proposal{
+		add(fmt.Sprintf("Shows/%s {tmdb-%d}/Season %02d/%s S%02dE%02d.mkv", title, tmdb, season, title, season, episode), localmedia.Proposal{
 			Kind: "episode", Candidates: []localmedia.Candidate{{TMDB: tmdb, Title: title, Kind: "episode"}},
 			Season: season, Episodes: []int{episode},
 		})

@@ -80,6 +80,16 @@ func madeUpWord(h uint64) string {
 	return strings.ToUpper(w[:1]) + w[1:]
 }
 
+// personName is person p's name in this library. The sweep's first people,
+// credited in the window both sweep sizes share, are its Star search
+// results (sweepSearchTitle).
+func (g *generator) personName(p int32) string {
+	if g.sweep && p <= SweepSearchResults {
+		return sweepSearchTitle
+	}
+	return personName(p)
+}
+
 // personName is person p's name. One person in two hundred carries a
 // common English first name, so a people search matches sparsely.
 func personName(p int32) string {
@@ -135,7 +145,7 @@ func (g *generator) details(key core.RatingKey, s Shape, title string) error {
 			if p%2 == 0 {
 				thumb = "/person" + strconv.Itoa(int(p)) + ".jpg"
 			}
-			if err := g.insert("catalog_credits", "key,person_tmdb,name,role,kind,ord,thumb", k, int64(p), personName(p), role, group.kind, ord, thumb); err != nil {
+			if err := g.insert("catalog_credits", "key,person_tmdb,name,role,kind,ord,thumb", k, int64(p), g.personName(p), role, group.kind, ord, thumb); err != nil {
 				return err
 			}
 		}
