@@ -68,8 +68,8 @@ func (s *Snapshot[T]) Read(ctx context.Context, load func() (T, error)) (T, erro
 		var zero T
 		return zero, err
 	}
-	generation := s.generation.Load()
 	s.mu.Lock()
+	generation := s.generation.Load()
 	if s.ready && s.loaded == generation && (s.ttl == 0 || time.Now().Before(s.expires)) {
 		value := s.value
 		s.mu.Unlock()
