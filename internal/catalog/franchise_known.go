@@ -20,6 +20,12 @@ import (
 // those are all of them. The total is then the franchise tally, less the
 // franchises without a tally member (a partial index), corrected over the
 // franchises that hold a re-checked title.
+//
+// A movie released after the horizon is pending (tally_pending.go) and not
+// a tally member. The pending set appends what it changes of a known count
+// to catalog_franchise_known_delta, so a franchise's known count is
+// known_count plus its unfolded delta rows. The tally fold moves them
+// (foldFranchiseKnown), and a read re-checks the franchises they name.
 const (
 	franchiseKnownComponent = "catalog_franchise_known"
 	franchiseKnownVersion   = 1
@@ -98,15 +104,72 @@ CREATE INDEX catalog_franchises_unknown ON catalog_franchises(collection_id) WHE
 `
 
 // franchiseKnownRefresh recounts known_count for the franchises predicate
-// selects.
+// selects: their settled known members, less the delta rows not yet folded,
+// which count them already.
 func franchiseKnownRefresh(predicate string) string {
 	return `UPDATE catalog_franchises SET known_count=(SELECT COUNT(*) FROM catalog_titles t
- WHERE t.collection_id=catalog_franchises.collection_id AND ` + franchiseMember("t") + ` AND t.release_known=1)
+ WHERE t.collection_id=catalog_franchises.collection_id AND ` + franchiseMember("t") + ` AND t.release_known=1 AND ` + tallySettledSQL("t.") + `)
+ -COALESCE((SELECT SUM(d) FROM catalog_franchise_known_delta k WHERE k.collection_id=catalog_franchises.collection_id),0)
  WHERE ` + predicate
 }
 
+// foldFranchiseKnown moves up to limit franchises' delta rows into their
+// known_count in one transaction and reports how many rows it moved. On
+// PostgreSQL a franchise row a writer holds is left for the next fold: the
+// writer may be waiting for a row this fold holds.
+func (c *Catalog) foldFranchiseKnown(ctx context.Context, limit int) (int64, error) {
+	if ready, err := store.Applied(ctx, c.db, franchiseKnownComponent, franchiseKnownVersion); err != nil || !ready {
+		return 0, err
+	}
+	db := store.WorkDB(ctx, c.db)
+	var pending bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_franchise_known_delta)`).Scan(&pending); err != nil || !pending {
+		return 0, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var n int64
+	if store.DialectOf(c.db) == store.Postgres {
+		// The franchises of the first rows: those whose row this fold
+		// can lock, and those without a row (their committed rows sum to
+		// zero).
+		if err := tx.QueryRowContext(ctx, `WITH candidates AS (
+ SELECT DISTINCT collection_id FROM (SELECT collection_id FROM catalog_franchise_known_delta ORDER BY id LIMIT ?) first_rows),
+locked AS (SELECT f.collection_id FROM catalog_franchises f WHERE f.collection_id IN (SELECT collection_id FROM candidates)
+ ORDER BY f.collection_id FOR UPDATE SKIP LOCKED),
+taken AS (SELECT collection_id FROM locked UNION ALL
+ SELECT c.collection_id FROM candidates c WHERE NOT EXISTS (SELECT 1 FROM catalog_franchises f WHERE f.collection_id=c.collection_id)),
+moved AS (DELETE FROM catalog_franchise_known_delta WHERE collection_id IN (SELECT collection_id FROM taken) RETURNING collection_id,d),
+summed AS (UPDATE catalog_franchises f SET known_count=f.known_count+m.d
+ FROM (SELECT collection_id,SUM(d) AS d FROM moved GROUP BY collection_id) m WHERE f.collection_id=m.collection_id)
+SELECT COUNT(*) FROM moved`, limit).Scan(&n); err != nil {
+			return 0, err
+		}
+	} else {
+		var hi int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM (SELECT id FROM catalog_franchise_known_delta ORDER BY id LIMIT ?) p`, limit).Scan(&hi); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE catalog_franchises SET known_count=known_count+(SELECT SUM(d) FROM catalog_franchise_known_delta k
+ WHERE k.collection_id=catalog_franchises.collection_id AND k.id<=?)
+ WHERE collection_id IN (SELECT collection_id FROM catalog_franchise_known_delta WHERE id<=?)`, hi, hi); err != nil {
+			return 0, err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM catalog_franchise_known_delta WHERE id<=?`, hi)
+		if err != nil {
+			return 0, err
+		}
+		n, _ = res.RowsAffected()
+	}
+	return n, tx.Commit()
+}
+
 func init() {
-	store.RegisterAfter(franchiseKnownComponent, "catalog")
+	// The pending set's delta rows (tally_pending.go) are in the count.
+	store.RegisterAfter(franchiseKnownComponent, "catalog", tallyPendingComponent)
 	store.Register(franchiseKnownComponent, franchiseKnownVersion, "")
 	chunk := func(pg bool) func(context.Context, *sql.Tx, string) (string, bool, error) {
 		return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
@@ -202,12 +265,16 @@ func (c *Catalog) franchiseFilteredTotal(ctx context.Context, f core.Filter, mem
 	// each is looked up by key, never by scanning the franchise members.
 	// PostgreSQL would otherwise hash both sides, so the lookups are
 	// fenced LATERAL subqueries there.
-	touched := `(SELECT DISTINCT x.collection_id FROM (` + unsettled + `) u
-		CROSS JOIN catalog_titles x ON x.key=u.key WHERE x.collection_id>0) c
+	// The franchises with unfolded delta rows are re-checked too: their
+	// stored known_count is not their count yet.
+	touched := `(SELECT x.collection_id FROM (` + unsettled + `) u
+		CROSS JOIN catalog_titles x ON x.key=u.key WHERE x.collection_id>0
+		UNION SELECT collection_id FROM catalog_franchise_known_delta) c
 		CROSS JOIN catalog_franchises f ON f.collection_id=c.collection_id WHERE f.member_count>=2`
 	if store.DialectOf(c.db) == store.Postgres {
-		touched = `(SELECT DISTINCT x.collection_id FROM (` + unsettled + `) u
-		CROSS JOIN LATERAL (SELECT t.collection_id FROM catalog_titles t WHERE t.key=u.key AND t.collection_id>0 OFFSET 0) x) c
+		touched = `(SELECT x.collection_id FROM (` + unsettled + `) u
+		CROSS JOIN LATERAL (SELECT t.collection_id FROM catalog_titles t WHERE t.key=u.key AND t.collection_id>0 OFFSET 0) x
+		UNION SELECT collection_id FROM catalog_franchise_known_delta) c
 		CROSS JOIN LATERAL (SELECT f.collection_id,f.known_count FROM catalog_franchises f
 			WHERE f.collection_id=c.collection_id AND f.member_count>=2 OFFSET 0) f`
 	}

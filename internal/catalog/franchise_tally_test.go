@@ -194,6 +194,8 @@ func TestFranchiseFilteredTotalFollowsWrites(t *testing.T) {
 			VALUES(?,'movie',?,'Movie','movie',?,1,0,?,'Saga')`, int64(core.MovieKey(tmdbID)), tmdbID, at, colID)
 	}
 	filter := core.Filter{Type: core.TypeMovie, LocalOnly: true}
+	// Every other step folds the deltas, so reads see both.
+	folded := false
 	check := func(step string) {
 		t.Helper()
 		where, args, err := c.franchiseMemberWhere(filter)
@@ -216,6 +218,27 @@ func TestFranchiseFilteredTotalFollowsWrites(t *testing.T) {
 		if err != nil || paged != want {
 			t.Fatalf("%s: page total=%d err=%v, want %d", step, paged, err, want)
 		}
+		// known_count and the unfolded delta rows count the tally members:
+		// known, not pending. Folding moves the rows into known_count.
+		var stale, orphans int
+		if err := db.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM catalog_franchises f WHERE known_count+COALESCE((SELECT SUM(d) FROM catalog_franchise_known_delta k
+			 WHERE k.collection_id=f.collection_id),0)<>(SELECT COUNT(*) FROM catalog_titles t
+			 WHERE t.collection_id=f.collection_id AND t.type='movie' AND t.browsable=1 AND t.adult=0 AND t.release_known=1
+			 AND NOT EXISTS (SELECT 1 FROM catalog_tally_pending p WHERE p.key=t.key))),
+			(SELECT COUNT(*) FROM catalog_franchises WHERE member_count<=0)`).Scan(&stale, &orphans); err != nil || stale != 0 || orphans != 0 {
+			t.Fatalf("%s: %d franchises hold a stale known count, %d hold no member (err %v)", step, stale, orphans, err)
+		}
+		if folded {
+			if _, err := c.foldLibraryTallies(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var left int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchise_known_delta`).Scan(&left); err != nil || left != 0 {
+				t.Fatalf("%s: %d delta rows left after the fold (%v)", step, left, err)
+			}
+		}
+		folded = !folded
 	}
 	movie(1, 10, released)
 	movie(2, 10, released)
@@ -238,9 +261,23 @@ func TestFranchiseFilteredTotalFollowsWrites(t *testing.T) {
 	check("a movie was deleted")
 	exec(`UPDATE catalog_franchises SET known_count=known_count+1 WHERE collection_id=30`)
 	exec(`UPDATE catalog_franchises SET known_count=known_count-1 WHERE collection_id=30`)
-	var stale int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f WHERE known_count<>(SELECT COUNT(*) FROM catalog_titles t
-		WHERE t.collection_id=f.collection_id AND t.type='movie' AND t.browsable=1 AND t.adult=0 AND t.release_known=1)`).Scan(&stale); err != nil || stale != 0 {
-		t.Fatalf("%d franchises hold a stale known count (err %v)", stale, err)
+	// Pending members: one moves franchise, one is deleted, one gains a
+	// past date, and the rest settle once the clock passes their release.
+	movie(9, 50, upcoming)
+	movie(10, 50, upcoming)
+	movie(11, 60, upcoming)
+	check("a franchise of upcoming movies")
+	exec(`UPDATE catalog_titles SET collection_id=60 WHERE key=?`, int64(core.MovieKey(10)))
+	check("an upcoming movie moved franchise")
+	exec(`UPDATE catalog_titles SET collection_id=70 WHERE key=?`, int64(core.MovieKey(11)))
+	check("a lone upcoming movie moved to a new franchise")
+	exec(`DELETE FROM catalog_titles WHERE key=?`, int64(core.MovieKey(11)))
+	check("an upcoming movie was deleted")
+	exec(`UPDATE catalog_titles SET released_ts=? WHERE key=?`, released, int64(core.MovieKey(10)))
+	check("an upcoming movie gained a past date")
+	now = now.Add(72 * time.Hour)
+	if _, _, err := c.settleTallyPending(ctx); err != nil {
+		t.Fatal(err)
 	}
+	check("the upcoming movies settled")
 }

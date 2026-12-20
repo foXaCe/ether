@@ -258,6 +258,17 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 			}
 		}
 	}
+	// The franchises' known counts (franchise_known.go).
+	for ctx.Err() == nil {
+		n, err := c.foldFranchiseKnown(ctx, tallyWriteRows)
+		if err != nil {
+			return moved, err
+		}
+		moved += n
+		if n < int64(tallyWriteRows) {
+			break
+		}
+	}
 	return moved, ctx.Err()
 }
 
