@@ -1598,17 +1598,29 @@ func seedRouteSweepVelaHome(ctx context.Context, a *App, viewer perfharness.View
 	if len(tracks) < 6*factor {
 		return fmt.Errorf("the sweep has %d plugin tracks, need %d", len(tracks), 6*factor)
 	}
-	// Two playlists at 1x and eleven at 10x, each mixing three tracks and
-	// one film, as a household's music and film playlists do.
+	// Two playlists at 1x and eleven at 10x. Every other one mixes three
+	// tracks with a film; the rest hold only tracks, four per scale step,
+	// with no stored poster, so Home draws their cover from the tracks as it
+	// does for a music listener's own playlists. One playlist is still empty.
 	playlists := 1 + factor
 	for n := range playlists {
-		items := []core.RatingKey{core.MovieKey(perfharness.SweepAnchorMovie + int64(n) + 1)}
-		for k := range 3 {
-			items = append(items, tracks[(n*3+k)%len(tracks)])
+		var items []core.RatingKey
+		if n%2 == 0 {
+			items = append(items, core.MovieKey(perfharness.SweepAnchorMovie+int64(n)+1))
+			for k := range 3 {
+				items = append(items, tracks[(n*3+k)%len(tracks)])
+			}
+		} else {
+			for k := range 4 * factor {
+				items = append(items, tracks[(n+k)%len(tracks)])
+			}
 		}
 		if _, err := a.state.Create(ctx, viewer.ID, fmt.Sprintf("Sweep mix %02d", n+1), items); err != nil {
 			return err
 		}
+	}
+	if _, err := a.state.Create(ctx, viewer.ID, "Sweep mix empty", nil); err != nil {
+		return err
 	}
 	// Tracks and films in progress: three of each at 1x, thirty at 10x.
 	for n := range 3 * factor {
