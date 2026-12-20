@@ -38,6 +38,12 @@ type bootstrapEntry struct {
 	checks    responseexpiry.Checks
 	payload   json.RawMessage
 	rows      []frontend.RowViewPageRequest
+	// decisions are the title visibility decisions the response's final
+	// validation made. A hit validates its rows against them: they stay
+	// right while the entry's freshness (which carries the availability
+	// generation) matches, and each is keyed by its policy, revision and
+	// title facts, so anything else is decided again.
+	decisions *frontend.VisibilityDecisions
 	previous  *bootstrapEntry
 }
 
@@ -228,8 +234,9 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				i.bootstrapMu.Unlock()
 				// The wire cache can outlive a replaced snapshot even when the
 				// viewer revision and grant deadlines still match.
-				err := i.validateBootstrapRows(r.Context(), entry.rows, entry.expires)
-				if err == nil && i.bootstrapEntryLive(entry) && entry.checks.Valid(r.Context()) {
+				hitCtx := frontend.WithVisibilityDecisions(r.Context(), entry.decisions)
+				err := i.validateBootstrapRows(hitCtx, entry.rows, entry.expires)
+				if err == nil && i.bootstrapEntryLive(entry) && entry.checks.Valid(hitCtx) {
 					varyLanguage(w)
 					cacheWithRevision(w, r, entry.payload, before.Viewer)
 					return
@@ -353,6 +360,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				pending.until = until
 				pending.checks = checks
 				pending.rows = lease.rows
+				pending.decisions = frontend.VisibilityDecisionsFrom(finalCtx)
 			} else if retryBootstrap(buildErr) && fallback != nil && i.bootstrapEntryLive(fallback) {
 				i.bootstraps[scope] = fallback
 			} else {

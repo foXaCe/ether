@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // VisibilityEvidencePreparer is a policy that can read visibility evidence
@@ -174,21 +175,31 @@ func (v Visibility) VisibleTitleMask(ctx context.Context, viewer *core.User, tit
 	return visible
 }
 
-// VisibilityDecisions carries the discovery decisions of one batch check to
-// the point checks of the same titles that follow it, such as the artwork
-// metadata jobs a batch was decided for. It lives exactly as long as the work
-// it was made for: nothing outlives that work, so no decision is served after
-// it ends. Use it only where the batch is decided before its point checks
-// start; rows of a page that check their titles concurrently share nothing
-// title by title, so their reads never depend on which row asks first.
+// VisibilityDecisions holds a request's discovery decisions: every context
+// of one GET or HEAD shares one (it lives in the request memo), so a title a
+// page already decided costs no read when a card, grant or row validation
+// checks it again. Work outside a request (the artwork metadata queue's
+// batches) attaches one explicitly with WithVisibilityDecisions, and a
+// cached response keeps the one its validation used, so a hit validates
+// against exactly those decisions. Nothing in it outlives its owner, and no
+// clock decides what it holds.
+//
+// The policy owns the contents: Set returns the policy's own decision set
+// for a key that must name everything the decisions depend on (the policy
+// and its revision).
 type VisibilityDecisions struct {
-	m sync.Map
+	mu   sync.Mutex
+	sets map[any]any
 }
 
 type visibilityDecisionsKey struct{}
 
+// visibilityDecisionsMemo names the request memo entry that holds a
+// request's decisions.
+const visibilityDecisionsMemo = "frontend:visibility-decisions"
+
 // WithVisibilityDecisions lets checks under ctx record and reuse decisions
-// in d.
+// in d instead of the request's own.
 func WithVisibilityDecisions(ctx context.Context, d *VisibilityDecisions) context.Context {
 	if d == nil {
 		return ctx
@@ -196,21 +207,32 @@ func WithVisibilityDecisions(ctx context.Context, d *VisibilityDecisions) contex
 	return context.WithValue(ctx, visibilityDecisionsKey{}, d)
 }
 
-// VisibilityDecisionsFrom returns the decisions attached to ctx, or nil.
+// VisibilityDecisionsFrom returns the decisions attached to ctx, else the
+// request's (every GET and HEAD has a request memo), else nil.
 func VisibilityDecisionsFrom(ctx context.Context) *VisibilityDecisions {
-	d, _ := ctx.Value(visibilityDecisionsKey{}).(*VisibilityDecisions)
+	if d, ok := ctx.Value(visibilityDecisionsKey{}).(*VisibilityDecisions); ok {
+		return d
+	}
+	if !reqmemo.Active(ctx) {
+		return nil
+	}
+	d, _ := reqmemo.Do(ctx, visibilityDecisionsMemo, func() (*VisibilityDecisions, error) {
+		return &VisibilityDecisions{}, nil
+	})
 	return d
 }
 
-// Load returns the decision recorded under key.
-func (d *VisibilityDecisions) Load(key any) (allowed, ok bool) {
-	v, ok := d.m.Load(key)
-	if !ok {
-		return false, false
+// Set returns the decision set stored under key, adding the one init makes.
+func (d *VisibilityDecisions) Set(key any, init func() any) any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if set, ok := d.sets[key]; ok {
+		return set
 	}
-	return v.(bool), true
+	if d.sets == nil {
+		d.sets = make(map[any]any)
+	}
+	set := init()
+	d.sets[key] = set
+	return set
 }
-
-// Store records a complete decision under key. The policy chooses the key:
-// it must name everything the decision depends on.
-func (d *VisibilityDecisions) Store(key any, allowed bool) { d.m.Store(key, allowed) }
