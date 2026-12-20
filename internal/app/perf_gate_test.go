@@ -85,7 +85,14 @@ func TestPerformanceGate(t *testing.T) {
 	}
 	smallScale, largeScale = smallScale.WithSharedCatalogue(smallScale), largeScale.WithSharedCatalogue(smallScale)
 	small := runPerfScale(t, "small", smallScale, mode == "quick")
-	large := runPerfScale(t, "large", largeScale, mode == "quick")
+	// Only the full pair re-measures failures, and only on SQLite does the
+	// rerun replay a copy of the prepared large library.
+	var prepared perfScaleSnapshot
+	largeRun := perfScaleRun{quick: mode == "quick"}
+	if mode != "quick" && os.Getenv(PerfGatePGEnv) == "" {
+		largeRun.keep = &prepared
+	}
+	large := runPerfScaleWith(t, "large", largeScale, largeRun)
 	var report bytes.Buffer
 	failures := comparePerfScales(&report, small, large)
 	t.Log("\n" + report.String())
@@ -96,13 +103,23 @@ func TestPerformanceGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode != "quick" && len(failures) > 0 && hasNewPerfFailure(failures, debt) {
+	if rerunClients := perfFailureClients(failures); mode != "quick" && len(rerunClients) > 0 && hasNewPerfFailure(failures, debt) {
 		// A one-time background job sometimes lands inside one measured
 		// cold or first pass and roughly doubles it, on a different row each
 		// run. Growth with library size repeats, so measure the large
 		// library again and keep only the rows that fail both times.
+		//
+		// Generating and preparing the large library takes most of the
+		// job's time budget, so the rerun replays the clients with failing
+		// rows against a copy of the library the first run prepared. Rows
+		// the rerun does not measure keep their first verdict only when
+		// strict; every failing row's client is replayed.
+		rerunRun := perfScaleRun{clients: rerunClients}
+		if prepared.dir != "" {
+			rerunRun.from = &prepared
+		}
 		var again bytes.Buffer
-		rerun := comparePerfScales(&again, small, runPerfScale(t, "large-rerun", largeScale, false))
+		rerun := comparePerfScales(&again, small, runPerfScaleWith(t, "large-rerun", largeScale, rerunRun))
 		t.Log("\nre-measured the large library:\n" + again.String())
 		failures = repeatedPerfFailures(failures, rerun)
 	}
@@ -131,6 +148,21 @@ func TestPerformanceGate(t *testing.T) {
 			t.Logf("%s stayed flat this run: remove it from %s once it does so reliably", key, perfDebtFile)
 		}
 	}
+}
+
+// perfFailureClients names the clients whose replay produced the failing
+// rows. A restricted viewer's listings are derived from the owner's client
+// of the same name, and the background hidden-set row is not a replay.
+func perfFailureClients(failures []gateFailure) map[string]bool {
+	clients := map[string]bool{}
+	for _, f := range failures {
+		if f.strict {
+			continue
+		}
+		client, _, _ := strings.Cut(f.key, " | ")
+		clients[strings.TrimSuffix(client, " restricted")] = true
+	}
+	return clients
 }
 
 func hasNewPerfFailure(failures []gateFailure, debt map[string]bool) bool {
@@ -670,11 +702,43 @@ func seedPerfScale(t *testing.T, ctx context.Context, dir, name string, scale pe
 	return viewers, caps
 }
 
+// perfScaleSnapshot is a library the gate has generated and prepared for its
+// replay (popularity rank, published personal rows, plugin shelves, the
+// hidden-set churn measurement), copied before any client request ran.
+type perfScaleSnapshot struct {
+	dir         string
+	viewers     []perfharness.Viewer
+	caps        map[string]int
+	hiddenChurn *perfharness.Row
+}
+
+type perfScaleRun struct {
+	quick bool
+	// keep receives a copy of the prepared library before the replay.
+	keep *perfScaleSnapshot
+	// from replays a prepared library instead of generating one. The run
+	// takes the snapshot's directory over.
+	from *perfScaleSnapshot
+	// clients, when set, limits the replay to these clients.
+	clients map[string]bool
+}
+
 func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool, routeReplay ...perfRouteReplay) []*perfharness.Row {
+	return runPerfScaleWith(t, name, scale, perfScaleRun{quick: quick}, routeReplay...)
+}
+
+func runPerfScaleWith(t *testing.T, name string, scale perfharness.Scale, run perfScaleRun, routeReplay ...perfRouteReplay) []*perfharness.Row {
 	start := time.Now()
+	quick := run.quick
 	sweep := len(routeReplay) != 0
+	if sweep && (run.keep != nil || run.from != nil || run.clients != nil) {
+		t.Fatal("the route sweep prepares its own libraries")
+	}
 	ctx := t.Context()
 	dir := t.TempDir()
+	if run.from != nil {
+		dir = run.from.dir
+	}
 	var ports []int
 	if !sweep {
 		ports = freePorts(t, 3)
@@ -686,7 +750,10 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	configurePerfScale(t, dir, sweep, ports)
 	var viewers []perfharness.Viewer
 	var caps map[string]int
-	if restoredSweep {
+	if run.from != nil {
+		viewers, caps = run.from.viewers, run.from.caps
+		t.Logf("%s: replaying the prepared library of an earlier run", name)
+	} else if restoredSweep {
 		viewers = openRouteSweepPGFixture(t, ctx, dir, name)
 	} else if fixtures := os.Getenv(routeSweepSQLiteFixturesEnv); sweep && fixtures != "" {
 		viewers = openRouteSweepSQLiteFixture(t, ctx, dir, name, fixtures)
@@ -735,61 +802,18 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		options.fixtureDisablePluginScheduler = true
 		options.fixtureEphemeralFrontendPorts = true
 	}
+	var hiddenChurn *perfharness.Row
+	if run.from != nil {
+		// The churn row measured the preparation, which the rerun skips.
+		churn := *run.from.hiddenChurn
+		hiddenChurn = &churn
+	} else {
+		hiddenChurn = preparePerfScale(t, ctx, name, scale, dir, trace, options, viewers, caps, run.keep, routeReplay...)
+		if sweep {
+			return nil
+		}
+	}
 	a, err := New(ctx, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.Close()
-	if !sweep && scale.PluginItems > 0 {
-		shelves := time.Now()
-		if err := publishPerfPluginShelfFixture(ctx, a, dir, viewers, 1); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		t.Logf("%s: published the plugin shelf fixture for %d viewers in %s", name, len(viewers), time.Since(shelves).Round(time.Millisecond))
-	}
-	// Cache keys without the wall-clock minute, so a replay that crosses a
-	// minute hits and misses as one that does not: the comparison is of
-	// work, not of when the replay ran.
-	a.catalog.FreezeCacheMinute()
-	// A production server builds the popularity rank at start and then
-	// moves popularity out of the title indexes (catalog rankLoop, under
-	// Run, which the gate does not call). Without both, every popularity
-	// page takes the pre-rank fallback that walks catalog_titles, which no
-	// running server serves.
-	if _, err := a.catalog.RebuildRank(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.catalog.ReplacePopularityIndexes(ctx); err != nil {
-		t.Fatal(err)
-	}
-	// Publish candidate output before opening any client listener. The
-	// restarted gate App must serve it without a startup model build.
-	if err := a.personalize.Rebuild(ctx, &core.User{ID: -1}); err != nil {
-		t.Fatal(err)
-	}
-	owner, err := a.users.ActiveUser(ctx, viewers[0].ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.personalize.Rebuild(ctx, owner); err != nil {
-		t.Fatal(err)
-	}
-	if sweep {
-		if perfAppStarted != nil {
-			perfAppStarted(a)
-		}
-		routeReplay[0](ctx, a, options, viewers, trace)
-		return nil
-	}
-	// Background hidden-set publication under evidence churn: its rows
-	// written must track the churned keys, not the set (nor the library).
-	hiddenChurn, err := perfharness.HiddenChurnRow(ctx, a.availability, scale)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("%s: hidden churn republish wrote %d rows, writer held %s", name, hiddenChurn.RowsMax, hiddenChurn.DBTime)
-	a.Close()
-	a, err = New(ctx, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,6 +841,9 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		clients = strings.Split(only, ",")
 	}
 	cs := gateSequence(perfharness.Only(perfharness.Clients(), clients), quick)
+	if run.clients != nil {
+		cs = slices.DeleteFunc(cs, func(c perfharness.Client) bool { return !run.clients[c.Name] })
+	}
 	if scale.HasSharedCatalogue() {
 		for _, client := range cs {
 			if client.Surface == "plex" {
@@ -1053,6 +1080,109 @@ WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err !
 	}
 	t.Logf("%s: replayed in %s", name, time.Since(start).Round(time.Millisecond))
 	return rows
+}
+
+// preparePerfScale readies a generated library for the replay the same way
+// on every run: the popularity rank, published personal rows, plugin
+// shelves and the hidden-set churn measurement. With keep set it copies the
+// prepared library there. The route sweep replays on the prepared App.
+func preparePerfScale(t *testing.T, ctx context.Context, name string, scale perfharness.Scale, dir, trace string, options Options, viewers []perfharness.Viewer, caps map[string]int, keep *perfScaleSnapshot, routeReplay ...perfRouteReplay) *perfharness.Row {
+	t.Helper()
+	sweep := len(routeReplay) != 0
+	a, err := New(ctx, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if !sweep && scale.PluginItems > 0 {
+		shelves := time.Now()
+		if err := publishPerfPluginShelfFixture(ctx, a, dir, viewers, 1); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		t.Logf("%s: published the plugin shelf fixture for %d viewers in %s", name, len(viewers), time.Since(shelves).Round(time.Millisecond))
+	}
+	// Cache keys without the wall-clock minute, so a replay that crosses a
+	// minute hits and misses as one that does not: the comparison is of
+	// work, not of when the replay ran.
+	a.catalog.FreezeCacheMinute()
+	// A production server builds the popularity rank at start and then
+	// moves popularity out of the title indexes (catalog rankLoop, under
+	// Run, which the gate does not call). Without both, every popularity
+	// page takes the pre-rank fallback that walks catalog_titles, which no
+	// running server serves.
+	if _, err := a.catalog.RebuildRank(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.catalog.ReplacePopularityIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Publish candidate output before opening any client listener. The
+	// restarted gate App must serve it without a startup model build.
+	if err := a.personalize.Rebuild(ctx, &core.User{ID: -1}); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := a.users.ActiveUser(ctx, viewers[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.personalize.Rebuild(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if sweep {
+		if perfAppStarted != nil {
+			perfAppStarted(a)
+		}
+		routeReplay[0](ctx, a, options, viewers, trace)
+		return nil
+	}
+	// Background hidden-set publication under evidence churn: its rows
+	// written must track the churned keys, not the set (nor the library).
+	hiddenChurn, err := perfharness.HiddenChurnRow(ctx, a.availability, scale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: hidden churn republish wrote %d rows, writer held %s", name, hiddenChurn.RowsMax, hiddenChurn.DBTime)
+	a.Close()
+	if keep != nil {
+		copied := time.Now()
+		snapshot := t.TempDir()
+		if err := copyPerfScaleDir(dir, snapshot); err != nil {
+			t.Fatal(err)
+		}
+		*keep = perfScaleSnapshot{dir: snapshot, viewers: viewers, caps: caps, hiddenChurn: hiddenChurn}
+		t.Logf("%s: kept a copy of the prepared library in %s", name, time.Since(copied).Round(time.Millisecond))
+	}
+	return hiddenChurn
+}
+
+// copyPerfScaleDir copies a closed App's data directory, database included,
+// cloning files where the file system can.
+func copyPerfScaleDir(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		switch {
+		case entry.IsDir():
+			return os.MkdirAll(target, 0o700)
+		case rel == "trace.jsonl":
+			return nil
+		case entry.Type() == fs.ModeSymlink:
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		case entry.Type().IsRegular():
+			return cloneFile(path, target)
+		}
+		return nil
+	})
 }
 
 // The promoted endpoint serves the Home page, whose default catalogue
