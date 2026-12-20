@@ -262,10 +262,103 @@ func seedRouteSweep(ctx context.Context, db *sql.DB, scale perfharness.Scale) er
 		) t WHERE u.is_owner=1`, at, at-45*86400, scale.SweepFactor); err != nil {
 		return err
 	}
+	if err := pinRouteSweepProbes(ctx, tx, at); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return checkRouteSweepFixture(ctx, db, scale)
+}
+
+// The sweep compares the same probe pages at both sizes. The generator deals
+// credits from a deck whose favourites gain titles as the library grows, so
+// the anchor movie's and the first show's people, and the episodes airing
+// in the Upcoming window, would otherwise differ between the two libraries.
+const (
+	routeSweepPinnedPerson  = 2000000001 // first pinned person; one block per probe
+	routeSweepPinnedMovies  = 12         // movies after the anchor in each pinned filmography
+	routeSweepPinnedShows   = 2          // common shows in each pinned filmography
+	routeSweepUpcomingShows = 2          // common shows with an episode in the Upcoming window
+)
+
+func pinRouteSweepProbes(ctx context.Context, tx *sql.Tx, at int64) error {
+	var showProbe int64
+	if err := tx.QueryRowContext(ctx, `SELECT key FROM catalog_titles WHERE type='show' ORDER BY sort_title, key LIMIT 1`).Scan(&showProbe); err != nil {
+		return fmt.Errorf("route sweep show probe: %w", err)
+	}
+	anchor := int64(core.MovieKey(perfharness.SweepAnchorMovie))
+	type credit struct{ kind, name string }
+	probes := []struct {
+		key     int64
+		credits []credit
+	}{
+		{anchor, []credit{{"director", "Sweep Director"}, {"writer", "Sweep Writer"}, {"writer", "Sweep Story Writer"},
+			{"crew", "Sweep Producer"}, {"crew", "Sweep Editor"}, {"cast", "Sweep Lead"}, {"cast", "Sweep Co-Star"},
+			{"cast", "Sweep Support"}, {"cast", "Sweep Villain"}, {"cast", "Sweep Friend"}, {"cast", "Sweep Neighbour"},
+			{"cast", "Sweep Cameo"}}},
+		{showProbe, []credit{{"cast", "Sweep Series Lead"}, {"cast", "Sweep Series Co-Star"}, {"cast", "Sweep Series Support"},
+			{"cast", "Sweep Series Guest"}, {"writer", "Sweep Series Writer"}, {"crew", "Sweep Series Producer"}}},
+	}
+	// Each pinned person's filmography: the probe, the movies after the
+	// anchor and the first common shows, all present at both sizes.
+	filmography := make([]int64, 0, routeSweepPinnedMovies+routeSweepPinnedShows)
+	for n := 1; n <= routeSweepPinnedMovies; n++ {
+		filmography = append(filmography, int64(core.MovieKey(perfharness.SweepAnchorMovie+int64(n))))
+	}
+	for n := 1; n <= routeSweepPinnedShows; n++ {
+		filmography = append(filmography, int64(core.ShowKey(int64(n))))
+	}
+	person := int64(routeSweepPinnedPerson)
+	for _, probe := range probes {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_credits WHERE key=? AND person_tmdb<>2000000000`, probe.key); err != nil {
+			return err
+		}
+		for ord, c := range probe.credits {
+			for _, key := range append([]int64{probe.key}, filmography...) {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb)
+					VALUES (?,?,?,?,?,?,'/p.jpg') ON CONFLICT DO NOTHING`, key, person, c.name, c.name, c.kind, ord); err != nil {
+					return err
+				}
+			}
+			person++
+		}
+	}
+	// "Closer to Your Taste" and "Under 105 Minutes" shelves come from the
+	// viewer's model, whose candidates grow with the library. Give both
+	// probes their own keywords and three genres no other title has, so no
+	// candidate outside their pinned filmography is similar enough at either
+	// size, and keep the anchor under the runtime that offers shorter picks.
+	for _, probe := range probes {
+		motif := "sweep anchor motif"
+		if probe.key == showProbe {
+			motif = "sweep series motif"
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_keywords WHERE key=?`, probe.key); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_keywords(key,keyword) VALUES (?,?)`, probe.key, motif); err != nil {
+			return err
+		}
+		for _, genre := range []string{"Sweep Noir", "Sweep Satire", "Sweep Western"} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_genres(key,genre) VALUES (?,?) ON CONFLICT DO NOTHING`, probe.key, genre); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET runtime_sec=7140 WHERE key=?`, anchor); err != nil {
+		return err
+	}
+	// Upcoming lists episodes released since yesterday that have aired. Give
+	// the first common shows' final episode an air date a few hours ago.
+	for n := 1; n <= routeSweepUpcomingShows; n++ {
+		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=?
+			WHERE key=(SELECT key FROM catalog_titles WHERE show_key=? AND type='episode' ORDER BY season DESC, episode DESC LIMIT 1)`,
+			at-6*3600, int64(core.ShowKey(int64(n)))); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkRouteSweepFixture(ctx context.Context, db *sql.DB, scale perfharness.Scale) error {
@@ -280,6 +373,9 @@ func checkRouteSweepFixture(ctx context.Context, db *sql.DB, scale perfharness.S
 		{"playlists", "SELECT COUNT(*) FROM state_playlists", 9 * scale.SweepFactor},
 		{"owner playlists", "SELECT COUNT(*) FROM state_playlists p JOIN auth_users u ON u.id=p.user_id WHERE u.is_owner=1", 3},
 		{"anchor person credits", "SELECT COUNT(*) FROM catalog_credits WHERE person_tmdb=2000000000 AND kind='cast'", 96},
+		{"pinned probe credits", "SELECT COUNT(*) FROM catalog_credits WHERE person_tmdb BETWEEN 2000000001 AND 2000000018", 18 * (1 + routeSweepPinnedMovies + routeSweepPinnedShows)},
+		{"anchor credits", "SELECT COUNT(*) FROM catalog_credits WHERE key=1000000000000101", 13},
+		{"probe-only genres", "SELECT COUNT(*) FROM catalog_genres WHERE genre IN ('Sweep Noir','Sweep Satire','Sweep Western')", 6},
 		{"plugin items", "SELECT COUNT(*) FROM plugin_items", scale.PluginItems},
 		{"viewers", "SELECT COUNT(*) FROM auth_users", 1 + scale.Viewers},
 		{"watch history", "SELECT COUNT(*) FROM state_history", 3 * scale.HistoryPerViewer * scale.SweepFactor},
