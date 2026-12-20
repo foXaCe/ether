@@ -491,7 +491,9 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			includeRelated := metadataOptionOn(q.Get("includeRelated"))
 			if includeRelated {
 				// Start from a separate request copy before rendering can change pr.
-				relatedCtx, cancel := frontend.WithDetailEnrichment(reqmemo.With(ctx))
+				// The shelves share the request's memo: a fresh one here read the
+				// viewer, plugin kinds and other request rows a second time.
+				relatedCtx, cancel := frontend.WithDetailEnrichment(ctx)
 				relatedCtx, relatedRequest := withOptionalDetailRequest(relatedCtx, pr)
 				result := make(chan *model.Related, 1)
 				relatedResult = result
