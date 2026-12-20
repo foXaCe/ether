@@ -158,6 +158,19 @@ func (s *Service) clearVisibility() {
 	s.visibilityMu.Unlock()
 }
 
+// ExpireVisibilityMemo drops the remembered decisions, as their 15-second
+// age bound would, without announcing a gate change. The route sweep calls
+// it before each cold request, whose measurement must not depend on how
+// long its setup took.
+func (s *Service) ExpireVisibilityMemo() {
+	if s == nil {
+		return
+	}
+	s.visibilityMu.Lock()
+	s.visibilityCache = nil
+	s.visibilityMu.Unlock()
+}
+
 // InvalidateTitleMatches drops remembered visibility after bindings move.
 func (s *Service) InvalidateTitleMatches() { s.gateChanged() }
 

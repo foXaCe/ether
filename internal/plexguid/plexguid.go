@@ -412,11 +412,8 @@ func (s *Service) done(k core.RatingKey) {
 	delete(s.force, k)
 	if len(s.pending) == 0 {
 		s.idle.Broadcast()
-		if s.idleSignal != nil {
-			close(s.idleSignal)
-			s.idleSignal = nil
-		}
 	}
+	s.settledLocked()
 	s.mu.Unlock()
 }
 
@@ -427,8 +424,18 @@ func (s *Service) busyLocked() {
 	}
 }
 
-// Idle returns nil when no GUID resolution is queued or running, or a
-// signal closed when the last one finishes.
+// settledLocked closes the idle signal once nothing is queued and no
+// bounded lookup (GUID or credits) is still running; s.mu is held.
+func (s *Service) settledLocked() {
+	if len(s.pending) == 0 && len(s.flights) == 0 && len(s.creditFlights) == 0 && s.idleSignal != nil {
+		close(s.idleSignal)
+		s.idleSignal = nil
+	}
+}
+
+// Idle returns nil when no GUID resolution is queued or running and no
+// bounded GUID or credits lookup is in flight, or a signal closed when the
+// last one finishes.
 func (s *Service) Idle() <-chan struct{} {
 	if s == nil {
 		return nil
@@ -849,6 +856,7 @@ func (s *Service) ResolveBounded(ctx context.Context, k core.RatingKey, wait tim
 		}
 		f = &resolveFlight{done: make(chan struct{})}
 		s.flights[k] = f
+		s.busyLocked()
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -858,6 +866,7 @@ func (s *Service) ResolveBounded(ctx context.Context, k core.RatingKey, wait tim
 			f.guid = g
 			s.mu.Lock()
 			delete(s.flights, k)
+			s.settledLocked()
 			s.mu.Unlock()
 			close(f.done)
 		}()

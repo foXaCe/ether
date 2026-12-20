@@ -655,6 +655,9 @@ func newRouteSweepWorker(ctx context.Context, opts Options, replica routeSweepRe
 			// availability is checked every 30 seconds in the same way.
 			current.livetv.ExpireSourceCache()
 			current.livetv.ExpireAppAvailability()
+			// Discovery visibility decisions are kept for 15 seconds in
+			// the same way.
+			current.availability.ExpireVisibilityMemo()
 		},
 		IssueWebCode: func(ctx context.Context, viewerID int64) (string, error) {
 			grants, err := identity.NewGrants(current.db, current.users, time.Hour, nil, current.cfg)

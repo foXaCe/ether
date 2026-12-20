@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"golang.org/x/sync/singleflight"
 )
 
 // redactedSecret is what the owner API shows in place of a stored secret.
@@ -673,6 +675,10 @@ type authCache struct {
 	mu  sync.Mutex
 	gen uint64
 	m   map[string]authEntry
+	// loads shares one source read among callers that miss together (a
+	// listing and the viewer availability check it starts), keyed by source
+	// and generation so a read from before a mutation is never joined.
+	loads singleflight.Group
 }
 
 type authEntry struct {
@@ -795,18 +801,41 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 		}
 		return e, nil
 	}
-	src, err := s.storedSourceByID(ctx, id)
-	if errors.Is(err, core.ErrNotFound) {
-		src, err = Source{}, nil
-	}
+	e, err := s.loadSourceEntry(ctx, id, gen)
 	if err != nil {
 		return authEntry{}, err
 	}
-	e = s.cacheSourceEntry(id, gen, authEntryFromSource(src, s.o.Now()))
 	if e.disabled {
 		return authEntry{}, core.ErrNotAvailable
 	}
 	return e, nil
+}
+
+// loadSourceEntry reads one source's settings into the cache. Callers that
+// miss at the same time share one read; one whose own context is still live
+// reads again if the shared read was cancelled.
+func (s *Service) loadSourceEntry(ctx context.Context, id string, gen uint64) (authEntry, error) {
+	load := func(ctx context.Context) (authEntry, error) {
+		src, err := s.storedSourceByID(ctx, id)
+		if errors.Is(err, core.ErrNotFound) {
+			src, err = Source{}, nil
+		}
+		if err != nil {
+			return authEntry{}, err
+		}
+		return s.cacheSourceEntry(id, gen, authEntryFromSource(src, s.o.Now())), nil
+	}
+	ch := s.authCache.loads.DoChan(id+"\x00"+strconv.FormatUint(gen, 10), func() (any, error) { return load(ctx) })
+	select {
+	case r := <-ch:
+		if r.Err != nil && ctx.Err() == nil && (errors.Is(r.Err, context.Canceled) || errors.Is(r.Err, context.DeadlineExceeded)) {
+			return load(ctx)
+		}
+		e, _ := r.Val.(authEntry)
+		return e, r.Err
+	case <-ctx.Done():
+		return authEntry{}, ctx.Err()
+	}
 }
 
 // cacheSourceEntry is shared by the individual and bulk source loaders.

@@ -614,6 +614,7 @@ func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, g
 		bg, cancel := context.WithTimeout(s.ctx, bgLookupTimeout)
 		f = &creditFlight{done: make(chan struct{}), cancel: cancel}
 		s.creditFlights[revision] = f
+		s.busyLocked()
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -633,6 +634,7 @@ func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, g
 			}
 			s.mu.Lock()
 			delete(s.creditFlights, revision)
+			s.settledLocked()
 			if shouldCoolDown && !errors.Is(bg.Err(), context.Canceled) {
 				if s.creditFails == nil || len(s.creditFails) >= maxCreditFails {
 					s.creditFails = map[core.RatingKey]creditFailure{}
