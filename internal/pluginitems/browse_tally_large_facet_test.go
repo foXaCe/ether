@@ -503,6 +503,8 @@ WHERE library_id = ?`, int64(libID))
 		WHERE plugin_id = ? AND kind_key = ? RETURNING schema_version`, active.declJSON, "test.works", "works").Scan(&active.schemaVersion); err != nil {
 		t.Fatal(err)
 	}
+	// UpsertKind replaces the cached declaration as it commits the new one.
+	s.invalidateKindCache("test.works", "works", libID)
 
 	// Simulate partial reindex (chunk 1 only), concurrent upsert + delete, and
 	// restart using the saved cursor to verify zero tally drift.

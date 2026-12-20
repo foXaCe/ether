@@ -123,3 +123,76 @@ func TestStoredEpisodeTotalBySeriesMatchesDirectCount(t *testing.T) {
 		}
 	}
 }
+
+// A plex.tv share filter's collection labels keep the maintained series sum
+// exact: the histogram reads each episode's collection name, and the few
+// episodes the owner tagged with a label are corrected one by one (#1427).
+func TestStoredEpisodeTotalBySeriesShareLabels(t *testing.T) {
+	ctx := context.Background()
+	c := newChunkTestCatalog(t)
+	now := c.now()
+	for id := int64(1); id <= 6; id++ {
+		rating := []string{"TV-PG", "TV-14", "TV-MA"}[id%3]
+		show := core.Title{Key: core.ShowKey(id), Type: core.TypeShow, Title: "Show", ContentRating: rating, Released: now.AddDate(-1, 0, 0)}
+		if err := c.upsert(ctx, show, upsertOpts{browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+		for ep := 1; ep <= 5; ep++ {
+			episode := core.Title{Key: core.EpisodeKey(id, 1, ep), Type: core.TypeEpisode, ShowKey: show.Key, Season: 1, Episode: ep, Title: "Ep", Released: now.AddDate(0, 0, -30+ep*7)}
+			if ep == 2 {
+				episode.ContentRating = "TV-MA" // its own rating, not the series'
+			}
+			if err := c.upsert(ctx, episode, upsertOpts{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, update := range []struct {
+		key   core.RatingKey
+		label string
+	}{{core.ShowKey(1), "Hidden"}, {core.EpisodeKey(2, 1, 1), "Hidden"}, {core.EpisodeKey(4, 1, 3), "kids"}} {
+		if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET collection_name=? WHERE key=?`, update.label, int64(update.key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Owner tags on a series and on single episodes, including one already
+	// carrying the label as its collection name and one in a capped series.
+	for _, tag := range []struct {
+		key core.RatingKey
+		tag string
+	}{{core.ShowKey(5), "hidden"}, {core.EpisodeKey(4, 1, 1), "hidden"}, {core.EpisodeKey(2, 1, 1), "hidden"}, {core.EpisodeKey(6, 1, 2), "kids"}, {core.EpisodeKey(3, 1, 1), "kids"}} {
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag) VALUES(?,?)`, int64(tag.key), tag.tag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	direct := func(f core.Filter) int {
+		t.Helper()
+		where, args, err := c.storedEpisodesWhere(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles e JOIN catalog_titles t ON t.key=e.show_key WHERE e.key>? AND e.key<? AND `+where,
+			append([]any{episodeKeyStart, episodeKeyEnd}, args...)...).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, child := range []core.Filter{
+		{ExcludeCollectionNames: []string{"Hidden"}},
+		{MaxContentRating: "TV-14", ExcludeCollectionNames: []string{"Hidden"}},
+		{IncludeCollectionNames: []string{"Kids"}},
+		{MaxContentRating: "TV-MA", IncludeCollectionNames: []string{"kids"}, ExcludeCollectionNames: []string{"hidden"}},
+	} {
+		show := child
+		show.Type = core.TypeShow
+		show.ChildVisibility = &child
+		got, ok, err := c.countStoredEpisodesBySeries(ctx, show)
+		if err != nil || !ok {
+			t.Fatalf("%+v: by series usable %v, error %v", child, ok, err)
+		}
+		if want := direct(show); got != want {
+			t.Fatalf("%+v: by series %d, direct %d", child, got, want)
+		}
+	}
+}

@@ -69,9 +69,18 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
       ('target-recording',?,'target-job','target-match','','recording',200,'{}',1,1)`, src, dst)
 	exec(`INSERT INTO notify_playback_failure(viewer_id,title_key,reason_key,expires_at) VALUES(?,'10','failed',1),(?,'11','failed',1)`, src, dst)
 
+	// PostgreSQL folds the collection counts after commit; fold them before
+	// reading the maintained tables directly.
+	fold := func() {
+		t.Helper()
+		if store.DialectOf(db) == store.Postgres {
+			exec(`SELECT collections_release_fold(1000000)`)
+		}
+	}
 	if err := users.MergeViewers(ctx, src, dst); err != nil {
 		t.Fatal(err)
 	}
+	fold()
 	count := func(q string, args ...any) int {
 		t.Helper()
 		var n int
@@ -140,6 +149,7 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
 		"identity_links": "viewer_id", "identity_grants": "viewer_id", "collections_specs": "owner_user_id",
 		"state_completed_year_event": "user_id", "state_completed_year_title": "user_id", "state_completed_year_count": "user_id",
 		"collections_release_projection": "owner_user_id", "collections_release_totals": "owner_user_id",
+		"collections_scope_projection": "owner_user_id", "collections_scope_totals": "owner_user_id",
 	}
 	for table, col := range left {
 		if n := count(`SELECT COUNT(*) FROM `+table+` WHERE `+col+`=?`, src); n != 0 {
@@ -151,6 +161,7 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
 	if err := users.RemoveViewer(ctx, dst); err != nil {
 		t.Fatal(err)
 	}
+	fold()
 	for table, col := range left {
 		if table == "collections_specs" {
 			continue

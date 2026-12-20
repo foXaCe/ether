@@ -274,9 +274,9 @@ func checkRouteSweepFixture(ctx context.Context, db *sql.DB, scale perfharness.S
 		want        int
 	}{
 		{"catalogue items", "SELECT COUNT(*) FROM catalog_titles", scale.Rows()},
-		{"collections", "SELECT COUNT(*) FROM collections_specs", 240 * scale.SweepFactor},
-		{"collection members", "SELECT COUNT(*) FROM collections_members", 240*48*scale.SweepFactor + routeSweepAnchorCollectionMembers - 48},
-		{"add-on collections", "SELECT COUNT(*) FROM collections_specs WHERE browse_group LIKE 'addon:%'", 80 * scale.SweepFactor},
+		{"collections", "SELECT COUNT(*) FROM collections_specs", routeSweepCollections * scale.SweepFactor},
+		{"collection members", "SELECT COUNT(*) FROM collections_members", routeSweepCollections*48*scale.SweepFactor + routeSweepAnchorCollectionMembers - 48},
+		{"add-on collections", "SELECT COUNT(*) FROM collections_specs WHERE browse_group LIKE 'addon:%'", routeSweepCollections * scale.SweepFactor / 3},
 		{"playlists", "SELECT COUNT(*) FROM state_playlists", 9 * scale.SweepFactor},
 		{"owner playlists", "SELECT COUNT(*) FROM state_playlists p JOIN auth_users u ON u.id=p.user_id WHERE u.is_owner=1", 3},
 		{"anchor person credits", "SELECT COUNT(*) FROM catalog_credits WHERE person_tmdb=2000000000 AND kind='cast'", 96},

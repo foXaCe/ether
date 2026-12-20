@@ -254,6 +254,11 @@ func restrictedListings(cs []perfharness.Client) []perfharness.Client {
 		var steps []perfharness.Step
 		for n, st := range c.Steps {
 			if keep[st.Name] || st.Discover != nil && n < last {
+				if c.Name == "infuse-jellyfin" {
+					// A page the owner's pass just hydrated is warm on
+					// one fixture and cold on the other: ask the next one.
+					st.Path = strings.Replace(st.Path, "StartIndex=1100", "StartIndex=1101", 1)
+				}
 				steps = append(steps, st)
 			}
 		}
@@ -293,6 +298,9 @@ var restrictedSteps = map[string]map[string]bool{
 		"/Items/Latest movies cold Home": true, "/Items/Latest movies": true,
 		"/Items/Latest shows cold Home": true, "/Items/Latest shows": true,
 		"/Movies/Recommendations cold Home": true,
+		// The restricted viewer's exact whole-server episode totals
+		// (#1427) come from the same maintained counts.
+		"episodes recursive total": true, "episodes recursive total deep": true, "episodes recursive IsPlayed DatePlayed": true,
 	},
 	"emby-sdk": {
 		"/Users/{id}/Views cold Home": true, "/Users/{id}/Items/Resume cold Home": true, "/Users/{id}/Items/Resume": true,

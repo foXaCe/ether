@@ -81,15 +81,61 @@ func sweepFixtureSteps(client Client) []Step {
 			sweepPlexHubDiscovery(),
 		}
 	case "vela":
-		return []Step{
+		steps := []Step{
 			{Name: "sweep Vela cast", Path: "/titles/" + ids.RatingKeyGUID(core.MovieKey(SweepAnchorMovie)), Discover: discoverMatrixVelaMovie},
 			{Name: "sweep playlists", Path: "/playlists?limit=24", Discover: discoverMatrixVelaID("velaPlaylist")},
 			{Name: "sweep playlist entry", Path: "/playlists/{velaPlaylist}?limit=24", Discover: discoverMatrixVelaEntry},
 			{Name: "sweep collection handle", Path: "/libraries/{movieLibrary}/collections?limit=1", Discover: discoverMatrixVelaCollection},
 			{Name: "sweep rows", Path: "/rows?limit=24", Discover: discoverSweepVelaRows},
 		}
+		steps = append(steps, sweepVelaCollectionsWalk("movieLibrary", "velaMovieCollectionsLast")...)
+		return append(steps, sweepVelaCollectionsWalk("seriesLibrary", "velaSeriesCollectionsLast")...)
 	}
 	return nil
+}
+
+// SweepFixtureCollectionPrefix names every authored collection the sweep
+// fixture seeds.
+const SweepFixtureCollectionPrefix = "Fixture collection "
+
+// sweepVelaCollectionsWalkPages bounds the walk: the large fixture's movie
+// library lists 60 pages of authored collections.
+const sweepVelaCollectionsWalkPages = 64
+
+// sweepVelaCollectionsWalk pages a Vela library's Collections tab until the
+// page that holds an entry other than the fixture's authored collections,
+// or the last page, and keeps that page's cursor in last. Every page before
+// it lists authored collections only, at either scale, so the swept last
+// page is where both scales reach the trailing sections.
+func sweepVelaCollectionsWalk(library, last string) []Step {
+	walk := last + "Walk"
+	discover := func(vars map[string]string, body []byte) {
+		var response struct {
+			Items []struct {
+				Collection struct{ Name string } `json:"collection"`
+			} `json:"items"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if json.Unmarshal(body, &response) != nil || vars[last] != "" {
+			return
+		}
+		authored := len(response.Items) > 0
+		for _, item := range response.Items {
+			authored = authored && strings.HasPrefix(item.Collection.Name, SweepFixtureCollectionPrefix)
+		}
+		if authored && response.NextCursor != "" {
+			vars[walk] = url.QueryEscape(response.NextCursor)
+			return
+		}
+		// This page reaches the end of the authored collections.
+		vars[last] = vars[walk]
+		delete(vars, walk)
+	}
+	steps := []Step{{Name: "sweep " + library + " collections walk", Path: "/libraries/{" + library + "}/collections?limit=100", Discover: discover}}
+	for range sweepVelaCollectionsWalkPages {
+		steps = append(steps, Step{Name: "sweep " + library + " collections walk", Path: "/libraries/{" + library + "}/collections?limit=100&cursor={" + walk + "}", Discover: discover})
+	}
+	return steps
 }
 
 // discoverSweepPlexStudio reads the studio from the anchor movie's detail,

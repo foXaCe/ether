@@ -28,9 +28,11 @@ import (
 //     finished long before a long one.
 //   - A migration that only creates or drops plain indexes is a unit of the
 //     online work queue too: one index per writer turn that nothing
-//     interrupts (buildIndexTurn). It is applied in its place instead when a migration the upgrade applies
-//     after it was written to run after it: one that names one of its
-//     indexes, or that drops or renames what one of them is built on
+//     interrupts (buildIndexTurn), every index it creates before any it
+//     drops, so its readers keep the old index until the new one exists.
+//     It is applied in its place instead when a migration the upgrade
+//     applies after it was written to run after it: one that names one of
+//     its indexes, or that drops or renames what one of them is built on
 //     (keepsItsPlace). A migration applied by Go code is read from what it
 //     declares it does by name (RegisterSQLiteSchemaChanges).
 //   - A migration that follows a deferred one (same component, or a component
@@ -230,6 +232,25 @@ func onlineIndexOps(m migration) []onlineIndexOp {
 		seen[key] = true
 		ops = append(ops, op)
 	}
+	// Expand, then contract. Online, each statement is a writer turn of its
+	// own and readers run between them, so a migration that replaces an
+	// index (DROP INDEX old; CREATE INDEX new) built as written leaves its
+	// readers with neither for as long as the new index takes to build, and
+	// SQLite plans their statements as scans. Every index the migration
+	// creates is built before any it drops goes: a reader keeps the old
+	// index until the new one is there. The names are distinct (above), so
+	// the order changes nothing but when each index exists; the schema the
+	// migration leaves is the same.
+	slices.SortStableFunc(ops, func(a, b onlineIndexOp) int {
+		switch {
+		case a.drop == b.drop:
+			return 0
+		case b.drop:
+			return -1
+		default:
+			return 1
+		}
+	})
 	return ops
 }
 
@@ -1268,25 +1289,51 @@ func Applied(ctx context.Context, db *sql.DB, component string, version int) (bo
 
 var missingIndexError = regexp.MustCompile(`no such index: "?([A-Za-z_][A-Za-z_0-9]*)`)
 
-// withoutPendingHint removes an INDEXED BY that names an index the running
-// upgrade has not built yet. The hint only chooses a plan, so the statement
-// returns the same rows without it. Any other missing index stays an error.
-func (g *writeGate) withoutPendingHint(query string, err error) (string, bool) {
+// NotIndexed, as an index fallback, reads the table through its primary key.
+const NotIndexed = "-"
+
+var indexFallbacks sync.Map // index name -> fallback
+
+// RegisterIndexFallback names the index that serves index's role in the
+// schema before it: while an online upgrade has not built index yet, a
+// statement pinned to it is pinned to fallback instead (NotIndexed reads the
+// primary key). Without a fallback the pin is dropped, and SQLite plans the
+// statement on statistics alone.
+func RegisterIndexFallback(index, fallback string) {
+	indexFallbacks.Store(index, fallback)
+}
+
+// withoutPendingHint rewrites an INDEXED BY that names an index the running
+// upgrade has not built yet. pinned names the registered fallback instead
+// (empty when there is none); stripped has no pin at all. Either hint only
+// chooses a plan, so the statement returns the same rows. Any other missing
+// index stays an error.
+func (g *writeGate) withoutPendingHint(query string, err error) (pinned, stripped string, ok bool) {
 	if g == nil || err == nil {
-		return "", false
+		return "", "", false
 	}
 	p := g.online.Load()
 	if p == nil {
-		return "", false
+		return "", "", false
 	}
 	match := missingIndexError.FindStringSubmatch(err.Error())
 	if match == nil || !p.buildsIndex(match[1]) {
-		return "", false
+		return "", "", false
 	}
 	hint, compileErr := regexp.Compile(`(?i)\s+INDEXED\s+BY\s+"?` + regexp.QuoteMeta(match[1]) + `"?([^A-Za-z_0-9"]|$)`)
 	if compileErr != nil {
-		return "", false
+		return "", "", false
 	}
-	stripped := hint.ReplaceAllString(query, " $1")
-	return stripped, stripped != query
+	stripped = hint.ReplaceAllString(query, " $1")
+	if stripped == query {
+		return "", "", false
+	}
+	if fallback, found := indexFallbacks.Load(match[1]); found {
+		replacement := " INDEXED BY " + fallback.(string) + "$1"
+		if fallback == NotIndexed {
+			replacement = " NOT INDEXED$1"
+		}
+		pinned = hint.ReplaceAllString(query, replacement)
+	}
+	return pinned, stripped, true
 }

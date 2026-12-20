@@ -169,3 +169,78 @@ func TestFranchiseTallyTriggersRebuildCursorAndFilters(t *testing.T) {
 		t.Fatalf("rebuilt page = %+v err=%v", rebuilt, err)
 	}
 }
+
+// A plain library's franchise total is read from the franchise tally and
+// the known-release counts, corrected over the franchises holding a title
+// the tally re-checks. Every write keeps it equal to proving each franchise.
+func TestFranchiseFilteredTotalFollowsWrites(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	c, err := New(db, nil, config.Catalog{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	c.SetNow(func() time.Time { return now })
+	released, upcoming := now.Add(-48*time.Hour).Unix(), now.Add(48*time.Hour).Unix()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	movie := func(tmdbID, colID, at int64) {
+		exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,released_ts,browsable,adult,collection_id,collection_name)
+			VALUES(?,'movie',?,'Movie','movie',?,1,0,?,'Saga')`, int64(core.MovieKey(tmdbID)), tmdbID, at, colID)
+	}
+	filter := core.Filter{Type: core.TypeMovie, LocalOnly: true}
+	check := func(step string) {
+		t.Helper()
+		where, args, err := c.franchiseMemberWhere(filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f WHERE f.member_count>=2 AND EXISTS (
+			SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND `+where+`)`, args...).Scan(&want); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := c.franchiseFilteredTotal(ctx, filter, where, args)
+		if err != nil || !ok {
+			t.Fatalf("%s: maintained total unavailable (ok=%v err=%v)", step, ok, err)
+		}
+		if got != want {
+			t.Fatalf("%s: total=%d, proving each franchise gives %d", step, got, want)
+		}
+		_, paged, err := c.FranchiseFilteredPage(ctx, filter, 0, 10, 0, 0, true)
+		if err != nil || paged != want {
+			t.Fatalf("%s: page total=%d err=%v, want %d", step, paged, err, want)
+		}
+	}
+	movie(1, 10, released)
+	movie(2, 10, released)
+	movie(3, 20, upcoming)
+	movie(4, 20, upcoming)
+	movie(5, 30, 0)
+	movie(6, 30, 0)
+	movie(7, 40, released)
+	movie(8, 40, upcoming)
+	check("seeded") // 10 and 40
+	exec(`UPDATE catalog_titles SET released_ts=? WHERE key=?`, released, int64(core.MovieKey(5)))
+	check("an undated movie gained a date")
+	exec(`UPDATE catalog_titles SET released_ts=? WHERE key=?`, now.Add(-10*time.Minute).Unix(), int64(core.MovieKey(3)))
+	check("a movie released within the hour")
+	exec(`UPDATE catalog_titles SET browsable=0 WHERE key=?`, int64(core.MovieKey(7)))
+	check("a franchise lost its released movie")
+	exec(`UPDATE catalog_titles SET collection_id=10 WHERE key=?`, int64(core.MovieKey(6)))
+	check("a movie moved franchise")
+	exec(`DELETE FROM catalog_titles WHERE key=?`, int64(core.MovieKey(1)))
+	check("a movie was deleted")
+	exec(`UPDATE catalog_franchises SET known_count=known_count+1 WHERE collection_id=30`)
+	exec(`UPDATE catalog_franchises SET known_count=known_count-1 WHERE collection_id=30`)
+	var stale int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f WHERE known_count<>(SELECT COUNT(*) FROM catalog_titles t
+		WHERE t.collection_id=f.collection_id AND t.type='movie' AND t.browsable=1 AND t.adult=0 AND t.release_known=1)`).Scan(&stale); err != nil || stale != 0 {
+		t.Fatalf("%d franchises hold a stale known count (err %v)", stale, err)
+	}
+}

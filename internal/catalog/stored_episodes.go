@@ -575,7 +575,8 @@ func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (in
 	}
 	show = c.viewerPaging(ctx, show)
 	if core.BoundedItemTotals(ctx) {
-		return c.cachedBoundedEpisodeCount(ctx, show)
+		total, _, err := c.cachedBoundedEpisodeCount(ctx, show)
+		return total, err
 	}
 	if g := show.Group; g != nil {
 		if uid, ok := episodeResumeViewer(g); ok {
@@ -724,8 +725,24 @@ func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (in
 	return count(ctx)
 }
 
+// storedEpisodeTotal is CountStoredEpisodes, reporting whether a client
+// listing's total is exact rather than stopped at core.ItemTotalMatchLimit.
+func (c *Catalog) storedEpisodeTotal(ctx context.Context, show core.Filter) (int, bool, error) {
+	if !core.BoundedItemTotals(ctx) || show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
+		total, err := c.CountStoredEpisodes(ctx, show)
+		return total, true, err
+	}
+	if err := c.ensureCatalogueSources(ctx, show); err != nil {
+		return 0, false, err
+	}
+	return c.cachedBoundedEpisodeCount(ctx, c.viewerPaging(ctx, show))
+}
+
 // Keep bounded response totals separate from the exact export count cache.
-func (c *Catalog) cachedBoundedEpisodeCount(ctx context.Context, show core.Filter) (int, error) {
+// exact reports a total read from the maintained counts (or the viewer's
+// own played set), which holds however large it is. Other totals stop at
+// core.ItemTotalMatchLimit.
+func (c *Catalog) cachedBoundedEpisodeCount(ctx context.Context, show core.Filter) (int, bool, error) {
 	if c.storedBrowseUncacheable(show) || directBrowseEvidence(show) || otherBrowseEvidence(show) {
 		return c.boundedEpisodeCount(ctx, show)
 	}
@@ -735,38 +752,82 @@ func (c *Catalog) cachedBoundedEpisodeCount(ctx context.Context, show core.Filte
 	count, ok := c.countCache[key]
 	c.cacheMu.RUnlock()
 	if ok && count.gen == gen && count.minute == minute {
-		return count.total, nil
+		return count.total, count.exact, nil
 	}
-	return c.bulkCountReads.Do(ctx, browseCountRead{key, gen, minute}, func(ctx context.Context) (int, error) {
-		total, err := c.boundedEpisodeCount(ctx, show)
+	var exact bool
+	total, err := c.bulkCountReads.Do(ctx, browseCountRead{key, gen, minute}, func(ctx context.Context) (int, error) {
+		total, isExact, err := c.boundedEpisodeCount(ctx, show)
 		if err == nil {
 			c.cacheMu.Lock()
 			if len(c.countCache) >= 1024 {
 				c.countCache = map[string]cachedCount{}
 			}
-			c.countCache[key] = cachedCount{total: total, gen: gen, minute: minute}
+			c.countCache[key] = cachedCount{total: total, exact: isExact, gen: gen, minute: minute}
 			c.cacheMu.Unlock()
 		}
 		return total, err
 	})
+	if err != nil {
+		return 0, false, err
+	}
+	// A shared read may have run in another request; its cached entry
+	// carries whether the total was exact.
+	c.cacheMu.RLock()
+	count, ok = c.countCache[key]
+	c.cacheMu.RUnlock()
+	if ok && count.gen == gen && count.minute == minute && count.total == total {
+		exact = count.exact
+	}
+	return total, exact, nil
 }
 
-func (c *Catalog) boundedEpisodeCount(ctx context.Context, show core.Filter) (int, error) {
+// boundedEpisodeCount answers a client listing's episode total. The
+// maintained per-series counts and the viewer's played set give an exact
+// total in statements that do not grow with the library. The remaining
+// filter shapes count matching rows up to core.ItemTotalMatchLimit.
+func (c *Catalog) boundedEpisodeCount(ctx context.Context, show core.Filter) (int, bool, error) {
 	if total, ok, err := c.countStoredEpisodesBySeries(ctx, show); ok || err != nil {
-		return min(total, core.ItemTotalMatchLimit), err
+		return total, err == nil, err
 	}
 	if g := show.Group; g != nil {
 		if uid, ok := episodeResumeViewer(g); ok {
 			where, args, err := c.storedEpisodesWhere(show)
 			if err != nil {
-				return 0, err
+				return 0, false, err
 			}
-			return countItemMatches(ctx, c.metadataReader(ctx), resumableEpisodesFrom+where, append([]any{uid}, args...))
+			// The viewer's in-progress rows bound this count.
+			var total int
+			err = store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*)`+resumableEpisodesFrom+where, append([]any{uid}, args...), &total)
+			return total, err == nil, err
 		}
 		if watchedOnly(*g) {
-			show.Group = nil
-			return c.CountPlayedEpisodes(ctx, show, g.UserID, 0)
+			plain := show
+			plain.Group = nil
+			total, err := c.CountPlayedEpisodes(ctx, plain, g.UserID, 0)
+			return total, err == nil, err
 		}
+		if unwatchedOnly(*g) {
+			plain := show
+			plain.Group = nil
+			if all, ok, err := c.countStoredEpisodesBySeries(ctx, plain); err != nil {
+				return 0, false, err
+			} else if ok {
+				played, err := c.CountPlayedEpisodes(ctx, plain, g.UserID, 0)
+				if err != nil {
+					return 0, false, err
+				}
+				return max(all-played, 0), true, nil
+			}
+		}
+	}
+	total, err := c.cappedEpisodeCount(ctx, show)
+	return total, false, err
+}
+
+func (c *Catalog) cappedEpisodeCount(ctx context.Context, show core.Filter) (int, error) {
+	if g := show.Group; g != nil && watchedOnly(*g) {
+		show.Group = nil
+		return c.CountPlayedEpisodes(ctx, show, g.UserID, 0)
 	}
 	if hasCollectionMembers(show) && show.IncludeKeys == nil {
 		from, filter, bindings := c.storedEpisodePageScope(show)
@@ -968,10 +1029,13 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 	if q.NoTotal {
 		total = offset + limit
 	} else {
-		total, err = c.CountStoredEpisodes(ctx, q.Filter)
+		var exact bool
+		total, exact, err = c.storedEpisodeTotal(ctx, q.Filter)
 		if err != nil {
 			return core.Page{}, err
 		}
+		// A maintained total needs no lookahead row or page estimate.
+		boundedTotal = boundedTotal && !exact
 		if (!boundedTotal || total <= itemTotalCap) && (total == 0 || offset >= total) {
 			return core.Page{Items: []core.Title{}, Total: total, TotalExact: published}, nil
 		}

@@ -2967,9 +2967,31 @@ func (s *Service) rootWindow(ctx context.Context, v *core.User, device core.Devi
 	// reader can seek instead of returning the whole prefix to Go.
 	directOrder := byTime || q.Sort == core.SortKey || q.Sort == core.SortTitle ||
 		q.Sort == core.SortEpisodeSequence || q.Sort == core.SortReleased || q.Sort == core.SortPopularity && q.Desc
-	if !scanUnique && len(sources) == 1 && sources[0].catalogue && directOrder && q.MediaBrowserTypes &&
+	directEpisodes := !scanUnique && directOrder && q.MediaBrowserTypes &&
 		q.Recursive && len(q.Types) == 1 && q.Types[0] == core.TypeEpisode &&
-		indexedEpisodeQuery(q) && s.d.StoredEpisodes.HiddenSpecials != nil {
+		indexedEpisodeQuery(q) && s.d.StoredEpisodes.HiddenSpecials != nil
+	if directEpisodes && len(sources) > 1 {
+		// A plugin library with no episode level answers an exact empty
+		// page from its tallies. Drop it, so a lone catalogue source can
+		// still seek to a deep page instead of returning its whole prefix.
+		kept := make([]rootSource, 0, len(sources))
+		for _, source := range sources {
+			if source.plugin {
+				probe := source.query
+				probe.Offset, probe.Limit = 0, 1
+				page, err := s.LibraryItems(ctx, v, device, source.id, probe)
+				if err != nil {
+					return core.Page{}, err
+				}
+				if page.TotalExact && page.Total == 0 && len(page.Items) == 0 {
+					continue
+				}
+			}
+			kept = append(kept, source)
+		}
+		sources = kept
+	}
+	if directEpisodes && len(sources) == 1 && sources[0].catalogue {
 		source := sources[0]
 		source.query.Offset, source.query.Limit = q.Offset, q.Limit
 		page, err := s.LibraryItems(ctx, v, device, source.id, source.query)

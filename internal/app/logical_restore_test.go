@@ -67,6 +67,7 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 	for _, table := range []string{
 		"state_completed_year_event", "state_completed_year_title", "state_completed_year_count",
 		"collections_release_lock", "collections_release_projection", "collections_release_totals",
+		"collections_scope_projection", "collections_scope_totals",
 	} {
 		if want[table] == "" {
 			t.Fatalf("fixture did not exercise %s", table)

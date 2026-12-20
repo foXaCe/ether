@@ -38,6 +38,11 @@ func jellyfinLibrarySteps(f string) []Step {
 		{Name: "movies p1 IsFavorite", Class: classBrowse, Path: movies + "&filters=IsFavorite&sortBy=SortName&sortOrder=Ascending&startIndex=0"},
 		{Name: "series deep SortName", Class: classBrowse, Path: "/Items?excludeLocationTypes=Virtual&fields=" + f + "&includeItemTypes=Series&limit=50&parentId={showsView}&recursive=true&sortBy=SortName&sortOrder=Ascending&startIndex=600&userId={userId}"},
 		{Name: "episodes recursive MediaSources p2", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Fields=MediaSources&Limit=400&StartIndex=400"},
+		// The whole-server episode total is exact, from the maintained
+		// counts, at the first page and deep (#1427).
+		{Name: "episodes recursive total", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1"},
+		{Name: "episodes recursive total deep", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1&StartIndex=1100"},
+		{Name: "episodes recursive IsPlayed DatePlayed", Class: classBrowse, Path: "/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=25"},
 		{Name: "/Genres movies", Class: classBrowse, Path: "/Genres?parentId={moviesView}&includeItemTypes=Movie&sortBy=SortName&sortOrder=Ascending&enableImages=false&userId={userId}", Discover: discoverMBItem("genreId", "Genre")},
 		{Name: "movies p1 GenreIds", Class: classBrowse, Path: movies + "&genreIds={genreId}&sortBy=SortName&sortOrder=Ascending&startIndex=0"},
 		{Name: "/Studios movies", Class: classBrowse, Path: "/Studios?parentId={moviesView}&includeItemTypes=Movie&sortBy=SortName&sortOrder=Ascending&enableImages=false&userId={userId}", Discover: discoverMBItem("studioId", "Studio")},
@@ -56,6 +61,8 @@ func jellyfinLibrarySteps(f string) []Step {
 		// indexed plugin-item store: skipped on a fixture without one.
 		{Name: "plugin library p1", Class: classBrowse, Path: "/Items?excludeLocationTypes=Virtual&fields=" + f + "&limit=50&parentId={pluginView}&recursive=true&sortBy=SortName&sortOrder=Ascending&startIndex=0&userId={userId}"},
 		{Name: "plugin library deep", Class: classBrowse, Path: "/Items?excludeLocationTypes=Virtual&fields=" + f + "&limit=50&parentId={pluginView}&recursive=true&sortBy=SortName&sortOrder=Ascending&startIndex=24000&userId={userId}"},
+		// Played plugin items start from the viewer's played rows (#1427).
+		{Name: "plugin library IsPlayed DatePlayed", Class: classBrowse, Path: "/Items?fields=" + f + "&limit=25&parentId={pluginView}&recursive=true&sortBy=DatePlayed&sortOrder=Descending&filters=IsPlayed&userId={userId}"},
 		{Name: "mark series played", Class: classDetail, Method: http.MethodPost, Path: "/UserPlayedItems/{seriesId}?userId={userId}"},
 		{Name: "mark series unplayed", Class: classDetail, Method: http.MethodDelete, Path: "/UserPlayedItems/{seriesId}?userId={userId}"},
 		{Name: "favorite", Class: classDetail, Method: http.MethodPost, Path: "/UserFavoriteItems/{movieId}?userId={userId}"},

@@ -140,11 +140,22 @@ func seedPerfMatrixCatalogue(ctx context.Context, db *sql.DB, live, exercisePlug
 
 const routeSweepAnchorCollectionMembers = 100
 
+// routeSweepCollections is the sweep's authored collections per scale
+// factor: a quarter series collections, the rest movie collections. Vela
+// pages a library's Collections tab 100 at a time (reading one more to see
+// whether another page follows) and lists Year in Review, then franchises,
+// after the authored collections. With 200 series and 600 movie collections
+// per factor, page 1 of either library holds authored collections only at
+// both scales. The authored collections end on a page boundary at both
+// scales, so the page after them (the swept last page,
+// sweepVelaCollectionsWalk) holds the trailing sections alone at both.
+const routeSweepCollections = 800
+
 func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time, sweep ...perfharness.Scale) error {
 	count, movies, shows, first := 240, 5000, 5000, 101
 	if len(sweep) != 0 {
 		scale := sweep[0]
-		count *= scale.SweepFactor
+		count = routeSweepCollections * scale.SweepFactor
 		movies, shows, first = scale.Movies, scale.Shows, 1
 	}
 	for i := range count {
@@ -153,7 +164,7 @@ func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time, s
 			kind, media = "show", core.TypeShow
 		}
 		spec := core.CollectionSpec{
-			Name: fmt.Sprintf("Fixture collection %03d", i), MediaType: kind,
+			Name: fmt.Sprintf(perfharness.SweepFixtureCollectionPrefix+"%03d", i), MediaType: kind,
 			Sort: "source", Refresh: "weekly", BrowseInApps: true,
 			Sources: []core.CollectionSource{{Kind: "titles"}},
 		}

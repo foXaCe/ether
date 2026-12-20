@@ -40,9 +40,10 @@ func (s *Service) ListOwnedComplete(ctx context.Context, user *core.User, typ co
 // completeOwnedHeaders resolves shared member facts once for a complete list.
 func (s *Service) completeOwnedHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType) ([]core.Collection, error) {
 	eligible := make([]*specRow, 0, len(rows))
-	match := core.RequestedCollectionListOptions(ctx).MatchTitle
+	options := core.RequestedCollectionListOptions(ctx)
+	match := options.MatchTitle
 	for _, row := range rows {
-		if visible(row, user) && row.spec.BrowseInApps && typeMatches(row.spec, typ) &&
+		if (!options.ServerOnly || row.owner == 0) && visible(row, user) && row.spec.BrowseInApps && typeMatches(row.spec, typ) &&
 			(match == nil || match(row.spec.Name)) {
 			eligible = append(eligible, row)
 		}
@@ -114,8 +115,13 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 		}
 		return visit(nonempty)
 	}
-	match := core.RequestedCollectionListOptions(ctx).MatchTitle
-	stop, err := s.visitCollectionSpecs(ctx, user, typ, query, batchSize, after, sharedOnly, func(row *specRow) (bool, error) {
+	options := core.RequestedCollectionListOptions(ctx)
+	match := options.MatchTitle
+	// A server-only listing drops profile-owned collections, so it never
+	// builds their headers: a personal collection's header can read its
+	// whole membership.
+	serverOnly := sharedOnly || options.ServerOnly
+	stop, err := s.visitCollectionSpecs(ctx, user, typ, query, batchSize, after, serverOnly, func(row *specRow) (bool, error) {
 		if match != nil && !match(row.spec.Name) {
 			return false, nil
 		}
@@ -131,7 +137,7 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 	if stop, err := flush(); stop || err != nil {
 		return false, err
 	}
-	if !sharedOnly {
+	if !serverOnly {
 		if stop, err := visit(s.listEphemeral(user, typ)); stop || err != nil {
 			return false, err
 		}
@@ -149,7 +155,7 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 	var remainingIndexes []int
 	useHeads := allowHeads && (core.PublishedCollectionReads(ctx) || s.idx.current() == nil) && s.plainMemberViewer(user)
 	for i, row := range rows {
-		if useHeads && s.plainPersistedMembers(row) {
+		if useHeads && witnessedPersistedMembers(row) {
 			coldIDs = append(coldIDs, row.id)
 		} else {
 			remaining = append(remaining, row)
@@ -164,6 +170,9 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 	builds := make([]*memberSet, len(rows))
 	for i, row := range rows {
 		served[i] = heads[row.id].Keys
+		if row.spec.Limit > 0 {
+			served[i] = served[i][:min(len(served[i]), row.spec.Limit)]
+		}
 	}
 	if len(remaining) > 0 {
 		var sections []core.MediaType
@@ -208,10 +217,7 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 		keys := served[i]
 		col := s.collectionWithArt(ctx, row.withMembership(builds[i]), typ, keys, art)
 		if head, ok := heads[row.id]; ok {
-			col.ChildCount = head.Count
-			if col.RankedTop10 {
-				col.ChildCount = min(col.ChildCount, 10)
-			}
+			col.ChildCount = min(head.Count, collectionReadLimit(row.spec))
 		}
 		out = append(out, col)
 	}

@@ -367,7 +367,11 @@ func rolledBrowseHistoryCTE(partHistory string) string {
 	// viewer, joins plugin_items by seq for this library, and rolls each
 	// watched item's last_viewed_at up to its ancestor containers (up to the
 	// 5-level hierarchy) taking MAX(last_viewed_at) per item_ref.
-	return fmt.Sprintf(`WITH viewer_watch AS (
+	// MATERIALIZED keeps the viewer's watch rows the driving loop: inlined
+	// into each UNION branch, the parent_ref<>'' terms let SQLite start
+	// from plugin_items_parent_order and read the whole library to find
+	// the few (or no) items the viewer watched (#1427).
+	return fmt.Sprintf(`WITH viewer_watch AS MATERIALIZED (
 	SELECT p0.item_ref AS r0,
 	       p0.parent_ref AS r1,
 	       COALESCE(p1.parent_ref, '') AS r2,

@@ -167,6 +167,11 @@ func sweepContractSteps(client Client) []Step {
 			"/Items?Recursive=true&MinCommunityRating=7.5&OfficialRatings=PG-13%7CDE-16&Studios=Sweep%20Studio&MinRuntimeTicks=600000000&SortBy=PremiereDate&SortOrder=Descending",
 			"/Items?Recursive=true&IncludeItemTypes=Movie,Series&MinCommunityRating=7.5&Studios=Sweep%20Studio&SearchTerm=Star&StartIndex=24&Limit=24&SortBy=PremiereDate&SortOrder=Descending",
 			"/Items?IncludeItemTypes=Playlist&Limit=10",
+			// The whole-server episode listing as Jellyfin apps send it
+			// (#1427): its total and first page must not follow the
+			// number of stored episodes.
+			"/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=1",
+			"/Users/{userId}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=25",
 		}
 	case "vela":
 		// Calendar, collection detail and library pagination contracts.
@@ -177,6 +182,13 @@ func sweepContractSteps(client Client) []Step {
 			"/libraries/{movieLibrary}/items?limit=24&sort=title&direction=asc",
 			"/collections/{velaCollection}?limit=1", "/collections/{velaPageCollection}/page?row={velaCollectionRow}",
 		}
+		// The page where each library's authored collections end and its
+		// trailing sections (Year in Review, then franchises for movies)
+		// begin, found by sweepVelaCollectionsWalk at both scales.
+		steps = append(steps,
+			Step{Name: "library movies collections last page", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={velaMovieCollectionsLast}"},
+			Step{Name: "library shows collections last page", Class: classBrowse, Path: "/libraries/{seriesLibrary}/collections?limit=100&cursor={velaSeriesCollectionsLast}"},
+		)
 	}
 
 	for _, path := range paths {

@@ -118,11 +118,16 @@ type personalCredit struct {
 }
 
 type personalIdentityCache struct {
-	mu           sync.Mutex
-	items        map[string]personalIdentitySlot
-	saved        map[string][]personalShelf
-	loaded       map[string]personalIdentitySlot
-	inflight     map[string]chan struct{}
+	mu       sync.Mutex
+	items    map[string]personalIdentitySlot
+	saved    map[string][]personalShelf
+	loaded   map[string]personalIdentitySlot
+	inflight map[string]chan struct{}
+	// retryAt holds, per identity list, when a background refresh may next
+	// start after one that could not finish its rows (pending Home rows,
+	// or a build that was not admitted). A layout read keeps answering from
+	// the last list meanwhile instead of starting a build per request.
+	retryAt      map[string]time.Time
 	pending      []personalCredit
 	issueTimer   *time.Timer
 	creditsReady chan struct{}
@@ -259,18 +264,35 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 		if !admitted {
 			return
 		}
+		var found []personalShelf
 		loaded := func() []personalShelf {
 			defer finishBuild()
 			var pending atomic.Bool
 			shelves := i.loadPersonalShelves(frontend.WithFullHomeWorkPending(ctx, func() { pending.Store(true) }), &viewer, dev)
-			if ctx.Err() != nil || pending.Load() || i.policyGeneration(ctx) != gen.policy {
+			if ctx.Err() != nil || i.policyGeneration(ctx) != gen.policy {
+				return nil
+			}
+			if pending.Load() {
+				// Rows still filling are not kept as loaded shelves. The
+				// shelves found so far can still name the layout.
+				found = shelves
 				return nil
 			}
 			return shelves
 		}()
 		if loaded == nil {
+			i.rememberPendingIdentities(key, gen, cfg, found)
+			i.personal.mu.Lock()
+			if i.personal.retryAt == nil {
+				i.personal.retryAt = map[string]time.Time{}
+			}
+			i.personal.retryAt[key] = time.Now().Add(personalIdentityTTL)
+			i.personal.mu.Unlock()
 			return
 		}
+		i.personal.mu.Lock()
+		delete(i.personal.retryAt, key)
+		i.personal.mu.Unlock()
 		save := i.rememberLoaded(key, gen, cfg, &viewer, loaded)
 		// Publish both in-memory caches before releasing waiters. The disk
 		// copy can follow independently.
@@ -342,6 +364,20 @@ type storedPersonalShelf struct {
 	Name           string              `json:"name"`
 	Kind           string              `json:"kind"`
 	Count          int                 `json:"count"`
+}
+
+// sameShelfIdentities reports whether two identity lists save as the same
+// list.
+func sameShelfIdentities(a, b []personalShelf) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	ea, err := encodeShelves(a)
+	if err != nil {
+		return false
+	}
+	eb, err := encodeShelves(b)
+	return err == nil && string(ea) == string(eb)
 }
 
 func encodeShelves(in []personalShelf) ([]byte, error) {
@@ -429,6 +465,9 @@ func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cf
 	}
 	i.personal.items[key] = personalIdentitySlot{at: time.Now(), gen: gen, shelves: identities}
 	savedKey := personalSavedKey(string(i.protocol), v.ID, cfg)
+	// A refresh that finds the list the viewer already has saves nothing:
+	// the saved list is only written when the shelves change.
+	unchanged := sameShelfIdentities(i.personal.saved[savedKey], identities)
 	i.personal.saved[savedKey] = cloneShelves(identities)
 	prefix := fmt.Sprintf("%s\n%d\n", i.protocol, v.ID)
 	for existing := range i.personal.saved {
@@ -445,6 +484,10 @@ func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cf
 		if strings.HasPrefix(existing, prefix) && !strings.HasSuffix(existing, "\n"+personalConfigKey(cfg)) {
 			delete(i.personal.items, existing)
 		}
+	}
+	if unchanged {
+		i.personal.mu.Unlock()
+		return nil
 	}
 	if i.personal.saveSeq == nil {
 		i.personal.saveSeq = map[string]uint64{}
@@ -872,11 +915,81 @@ func (i *instance) loadedPersonalShelves(ctx context.Context, v *frontend.Viewer
 }
 
 // layoutPersonalShelves reads the shelves that define a client's Home layout:
-// the folder list and Emby's HomeSections. Clients keep that list, so it
-// waits for the shared build to finish rather than answering without the
-// owner's rows. The request context still bounds the wait.
+// the folder list and Emby's HomeSections. Clients keep that list, so a
+// shelf must never drop out of it while its rows are still being built. Home
+// rows stay pending for minutes at a time: after a restart until the
+// recommendation models are built, and while an upgrade finishes in the
+// background. A build with any row pending is not kept as loaded shelves, so
+// waiting for one answered with no shelves at all (#1581: the Networks shelf
+// and every other Home folder vanished from Jellyfin's Views until the
+// upgrade steps had finished).
+//
+// It answers from the last list the viewer had, this device's identity list
+// or the list saved for the viewer, and refreshes it in the background. Only
+// a viewer with no list yet, or whose policy changed since the list was made,
+// waits for the shared build, bounded by the request. That viewer then gets
+// the shelves the build found, even while some of its rows are pending.
 func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device) []personalShelf {
-	return i.loadedPersonalShelvesWithin(ctx, v, dev, 0)
+	cfg := i.personalConfig()
+	if v == nil || i.host.Experience == nil || dev.ID == "" {
+		return nil
+	}
+	key := personalCacheKey(string(i.protocol), v, dev, cfg)
+	gen := i.personalHomeGeneration(ctx, v.ID)
+	i.personal.mu.Lock()
+	slot, ok := i.personal.items[key]
+	saved := i.personal.saved[personalSavedKey(string(i.protocol), v.ID, cfg)]
+	i.personal.mu.Unlock()
+	if ok && slot.gen == gen && time.Since(slot.at) < personalIdentityTTL {
+		return cloneShelves(slot.shelves)
+	}
+	// A policy change can change which shelves the viewer has. The list
+	// from before it is not served; the build decides.
+	if !ok || slot.gen.policy == gen.policy {
+		last := slot.shelves
+		if len(last) == 0 {
+			if len(saved) == 0 {
+				saved = i.readPersonalIdentities(ctx, v.ID, cfg)
+			}
+			last = saved
+		}
+		if len(last) > 0 {
+			// The refresh runs off the request and writes nothing in it.
+			// One viewer has at most one refresh at a time, whichever of
+			// their devices asked, and a refresh that ended with rows
+			// still pending is not started again before retryAt.
+			i.personal.mu.Lock()
+			if !i.viewerRefreshingLocked(v.ID) && !time.Now().Before(i.personal.retryAt[key]) {
+				i.fillPersonalShelvesLocked(key, gen, cfg, v, dev)
+			}
+			i.personal.mu.Unlock()
+			return cloneShelves(last)
+		}
+	}
+	if shelves := i.loadedPersonalShelvesWithin(ctx, v, dev, 0); shelves != nil {
+		return shelves
+	}
+	// The build finished with rows still pending, or the request ended
+	// first. What it found is in the identity list (rememberPendingIdentities).
+	i.personal.mu.Lock()
+	slot, ok = i.personal.items[key]
+	i.personal.mu.Unlock()
+	if ok && slot.gen.policy == gen.policy {
+		return cloneShelves(slot.shelves)
+	}
+	return nil
+}
+
+// viewerRefreshingLocked reports whether a shelf build for any of the
+// viewer's devices is running. The caller holds personal.mu.
+func (i *instance) viewerRefreshingLocked(viewerID int64) bool {
+	prefix := fmt.Sprintf("%s\n%d\n", i.protocol, viewerID)
+	for key := range i.personal.inflight {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // loadedPersonalShelvesWithin waits up to wait for an unfinished build, or
@@ -925,6 +1038,11 @@ func (i *instance) rememberLoaded(key string, gen personalHomeStamp, cfg persona
 	}
 	i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, shelves: cloneLoaded(loaded)}
 	i.personal.mu.Unlock()
+	return i.cachePersonalIdentities(key, gen, cfg, v, shelfIdentities(loaded))
+}
+
+// shelfIdentities is the part of loaded shelves the identity list keeps.
+func shelfIdentities(loaded []personalShelf) []personalShelf {
 	identities := make([]personalShelf, len(loaded))
 	for n, shelf := range loaded {
 		shelf.titles = nil
@@ -933,7 +1051,29 @@ func (i *instance) rememberLoaded(key string, gen personalHomeStamp, cfg persona
 		shelf.row.Handle = ""
 		identities[n] = shelf
 	}
-	return i.cachePersonalIdentities(key, gen, cfg, v, identities)
+	return identities
+}
+
+// rememberPendingIdentities keeps the shelves a build found while some of its
+// rows were still pending, for a device that has no identity list at all. The
+// list is stale from the start, so the next read builds again, and it is never
+// saved for the viewer: a complete list, older or newer, always wins.
+func (i *instance) rememberPendingIdentities(key string, gen personalHomeStamp, cfg personalHomeConfig, found []personalShelf) {
+	if len(found) == 0 {
+		return
+	}
+	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	if cfg != i.personalConfig() {
+		return
+	}
+	if slot, ok := i.personal.items[key]; ok && len(slot.shelves) > 0 {
+		return
+	}
+	if i.personal.items == nil {
+		i.personal.items = map[string]personalIdentitySlot{}
+	}
+	i.personal.items[key] = personalIdentitySlot{gen: gen, shelves: shelfIdentities(found)}
 }
 
 func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf personalShelf) map[string]any {
@@ -955,19 +1095,9 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 }
 
 func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, items []any) []any {
-	ctx, dev := r.Context(), device(r)
-	key := personalCacheKey(string(i.protocol), v, dev, i.personalConfig())
-	gen := i.personalHomeGeneration(ctx, v.ID)
-	i.personal.mu.Lock()
-	slot, ok := i.personal.items[key]
-	i.personal.mu.Unlock()
-	// The view list needs folder names and counts, which the identity cache
-	// already holds. A first request without fresh identities still loads Home.
-	shelves := slot.shelves
-	if !ok || slot.gen != gen || time.Since(slot.at) >= personalIdentityTTL {
-		shelves = i.layoutPersonalShelves(ctx, v, dev)
-	}
-	shelves = i.personalViewShelves(r, shelves)
+	// The view list needs folder names and counts, which the identity list
+	// holds.
+	shelves := i.personalViewShelves(r, i.layoutPersonalShelves(r.Context(), v, device(r)))
 	if len(shelves) == 0 {
 		return items
 	}
