@@ -450,16 +450,19 @@ type failingRelatedSlots struct {
 	calls atomic.Int32
 }
 
-func (s *failingRelatedSlots) VersionSlots(ctx context.Context, req core.ResolveRequest, _ int, _ bool) ([]core.ReleaseVariant, error) {
+var errRelatedSlots = errors.New("related version source unavailable")
+
+// Shelves paint on the request's own context, so a failing version read is
+// what removes a shelf; no clock cuts a slow one short.
+func (s *failingRelatedSlots) VersionSlots(_ context.Context, req core.ResolveRequest, _ int, _ bool) ([]core.ReleaseVariant, error) {
 	if req.Title.Key == alien.Key {
 		s.calls.Add(1)
-		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, errRelatedSlots
 	}
 	return nil, nil
 }
 
-func TestRelatedVersionTimeoutKeepsTitleDetailAndHealthyShelf(t *testing.T) {
+func TestRelatedVersionFailureKeepsTitleDetailAndHealthyShelf(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
 	f.srv.recommender().(*fakeRecommender).related = []core.Hub{
