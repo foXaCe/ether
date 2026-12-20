@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // ETHE-16 A: preserve recorded older Home titles, including ordering and
@@ -176,6 +177,36 @@ func (c *discoveryEvidenceCatalog) PublishedDiscoveryEvidence(_ context.Context,
 		result[key] = core.PublishedDiscoveryEvidence{Admitted: c.admitted}
 	}
 	return result, nil
+}
+
+func TestDiscoveryProjectionsShareRequestEvidence(t *testing.T) {
+	x := setup(t)
+	x.c.Availability.MovieMode = config.ModePlayable
+	catalog := &discoveryEvidenceCatalog{fakeCatalog: x.cat, admitted: true}
+	x.s.d.Catalog = catalog
+	first := x.cat.titles[core.MovieKey(1)]
+	second := first
+	second.Key = core.MovieKey(2)
+	base := core.WithPublishedAvailability(t.Context())
+	request := reqmemo.WithPageSnapshot(base)
+
+	if got := x.s.FilterDiscovery(WithDiscoveryMemo(request), []core.Title{first, second}); len(got) != 2 {
+		t.Fatalf("row visibility = %v, want both titles", got)
+	}
+	for _, title := range []core.Title{second, first} {
+		card := WithDiscoveryMemo(request)
+		if got := x.s.FilterDiscovery(card, []core.Title{title}); len(got) != 1 {
+			t.Fatalf("card visibility for %v = %v, want one title", title.Key, got)
+		}
+	}
+	if catalog.calls != 1 {
+		t.Fatalf("row and card projections made %d evidence reads, want one", catalog.calls)
+	}
+
+	catalog.admitted = false
+	if got := x.s.FilterDiscovery(WithDiscoveryMemo(reqmemo.WithPageSnapshot(base)), []core.Title{first}); len(got) != 0 || catalog.calls != 2 {
+		t.Fatalf("new request visibility = %v, evidence reads = %d, want a fresh rejection", got, catalog.calls)
+	}
 }
 
 func TestDiscoveryMemoRefreshesEvidenceAfterVisibilityInvalidation(t *testing.T) {

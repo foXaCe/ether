@@ -198,7 +198,7 @@ func (c *Catalog) readStoredBatch(ctx context.Context, keys []core.RatingKey) (m
 	if len(missing) == 0 {
 		return out, nil
 	}
-	if snapshot != nil {
+	if fresh, _ := ctx.Value(freshPageTitleSnapshotsKey{}).(bool); snapshot != nil && !fresh {
 		// A response takes the shared cache only when it holds the whole
 		// batch, so a batch costs one read or none whatever earlier requests
 		// happened to hydrate. Pinned titles stay for the rest of the response.

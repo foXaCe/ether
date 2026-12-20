@@ -38,12 +38,6 @@ type bootstrapEntry struct {
 	checks    responseexpiry.Checks
 	payload   json.RawMessage
 	rows      []frontend.RowViewPageRequest
-	// decisions are the title visibility decisions the response's final
-	// validation made. A hit validates its rows against them: they stay
-	// right while the entry's freshness (which carries the availability
-	// generation) matches, and each is keyed by its policy, revision and
-	// title facts, so anything else is decided again.
-	decisions *frontend.VisibilityDecisions
 	previous  *bootstrapEntry
 }
 
@@ -234,13 +228,16 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				i.bootstrapMu.Unlock()
 				// The wire cache can outlive a replaced snapshot even when the
 				// viewer revision and grant deadlines still match.
-				hitCtx := frontend.WithVisibilityDecisions(r.Context(), entry.decisions)
+				hitCtx := r.Context()
 				err := i.validateBootstrapRows(hitCtx, entry.rows, entry.expires)
-				if err == nil && i.bootstrapEntryLive(entry) && entry.checks.Valid(hitCtx) {
+				live := i.bootstrapEntryLive(entry)
+				evidence := err == nil && live && entry.checks.Valid(hitCtx)
+				if evidence {
 					varyLanguage(w)
 					cacheWithRevision(w, r, entry.payload, before.Viewer)
 					return
 				}
+				slog.DebugContext(hitCtx, "Vela bootstrap cache revalidation missed", "rows_valid", err == nil, "entry_live", live)
 				if err != nil && !retryBootstrap(err) {
 					fail(w, err, r)
 					return
@@ -252,6 +249,10 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				}
 				delete(i.bootstraps, scope)
 				refresh = true
+			}
+			if entry != nil {
+				slog.DebugContext(r.Context(), "Vela bootstrap cache entry replaced",
+					"revision_matches", entry.revision == before, "freshness_matches", entry.freshness == freshness)
 			}
 			// Preserve the last complete visit through a replacement attempt.
 			// Only layout and listing changes can fall back. All access and
@@ -347,6 +348,10 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 			refreshRows = true
 		}
 		if pending != nil {
+			if lease.partial || revisionMoved {
+				slog.DebugContext(finalCtx, "Vela bootstrap assembly changed or incomplete",
+					"partial", lease.partial, "pending_work", pendingWork.Load(), "revision_moved", revisionMoved)
+			}
 			i.bootstrapMu.Lock()
 			total := len(payload)
 			for key, old := range i.bootstraps {
@@ -360,7 +365,6 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				pending.until = until
 				pending.checks = checks
 				pending.rows = lease.rows
-				pending.decisions = frontend.VisibilityDecisionsFrom(finalCtx)
 			} else if retryBootstrap(buildErr) && fallback != nil && i.bootstrapEntryLive(fallback) {
 				i.bootstraps[scope] = fallback
 			} else {

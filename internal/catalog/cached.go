@@ -437,11 +437,19 @@ func (c *Catalog) snapshotTimeAndGeneration(ctx context.Context) (time.Time, uin
 }
 
 type pageTitleSnapshotsKey struct{}
+type freshPageTitleSnapshotsKey struct{}
 
 // WithPageTitleSnapshots shares complete title reads across the stages of a
 // bounded Home or library page. A new catalogue generation gets a new memo.
 func WithPageTitleSnapshots(ctx context.Context) context.Context {
 	return context.WithValue(reqmemo.WithPageSnapshot(ctx), pageTitleSnapshotsKey{}, true)
+}
+
+// WithFreshPageTitleSnapshots gives an assembly its own catalogue reads.
+// A background fill of the process cache must not change the batches read
+// by an assembly that needs a fresh policy-checked page.
+func WithFreshPageTitleSnapshots(ctx context.Context) context.Context {
+	return context.WithValue(WithPageTitleSnapshots(ctx), freshPageTitleSnapshotsKey{}, true)
 }
 
 func pageTitleSnapshotsEnabled(ctx context.Context) bool {

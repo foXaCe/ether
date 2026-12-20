@@ -179,10 +179,8 @@ func (v Visibility) VisibleTitleMask(ctx context.Context, viewer *core.User, tit
 // of one GET or HEAD shares one (it lives in the request memo), so a title a
 // page already decided costs no read when a card, grant or row validation
 // checks it again. Work outside a request (the artwork metadata queue's
-// batches) attaches one explicitly with WithVisibilityDecisions, and a
-// cached response keeps the one its validation used, so a hit validates
-// against exactly those decisions. Nothing in it outlives its owner, and no
-// clock decides what it holds.
+// batches) attaches one explicitly with WithVisibilityDecisions. A cached
+// response revalidates with the current request's decisions.
 //
 // The policy owns the contents: Set returns the policy's own decision set
 // for a key that must name everything the decisions depend on (the policy
