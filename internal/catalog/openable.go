@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // SetPlaybackPins installs the owner pin lookup used by release visibility.
@@ -59,7 +60,9 @@ func (c *Catalog) pinSnapshot() *pinVisibility {
 	if p := c.pinVisibility.Load(); p != nil && p.gen == gen && p.content == content {
 		return p
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Request lineage charges the read to the request whose goroutine
+	// missed; a miss outside any request is named by its origin.
+	ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "catalog pin snapshot"), 2*time.Second)
 	defer cancel()
 	rows, err := c.db.QueryContext(ctx, `SELECT rp.rating_key, COALESCE(ct.type,''), COALESCE(ct.show_key,0), COALESCE(ct.season,0), COALESCE(ct.adult,0)
 		FROM resolver_pins rp LEFT JOIN catalog_titles ct ON ct.key=rp.rating_key`)
