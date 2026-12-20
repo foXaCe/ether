@@ -5,10 +5,12 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// BatchVisibility lets the workers warm the source's discovery evidence cache
-// for queued titles together. The source must use a memoizing availability filter.
+// BatchVisibility lets the workers decide the source's discovery visibility
+// for queued titles together; each job's own check reuses that decision. The
+// source's availability filter must honour frontend.VisibilityDecisions.
 // Configure before serving.
 func (q *MetadataQueue) BatchVisibility(source Source) {
 	q.mu.Lock()
@@ -34,9 +36,15 @@ func (q *MetadataQueue) prepareJobs(ready chan<- artworkMetadataJob) {
 				if q.ctx.Err() != nil {
 					return
 				}
-				ctx, cancel := context.WithTimeout(q.ctx, 2*time.Second)
+				// The batch's decisions travel with its jobs, so each job's
+				// own check reuses them instead of reading its title again.
+				decisions := &frontend.VisibilityDecisions{}
+				ctx, cancel := context.WithTimeout(frontend.WithVisibilityDecisions(q.ctx, decisions), 2*time.Second)
 				source.warmMetadataVisibility(ctx, q.active, jobs)
 				cancel()
+				for i := range jobs {
+					jobs[i].decisions = decisions
+				}
 			}
 			for _, job := range jobs {
 				select {
@@ -115,8 +123,9 @@ func (a Source) warmMetadataVisibility(ctx context.Context, active func(context.
 		if len(titles) > 1 {
 			// The verdicts are intentionally discarded. Read still checks the
 			// active viewer, title and parent policy, and current sessions. Its
-			// evidence lookup can reuse the availability cache only while the
-			// title facts and availability policy match and the entry is fresh.
+			// discovery check reuses the batch's decision (the job's
+			// VisibilityDecisions) only while the title facts, availability
+			// policy and visibility revision match.
 			vis.Available(viewerCtx, viewer, titles)
 		}
 	}

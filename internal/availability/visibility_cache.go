@@ -17,6 +17,14 @@ type visibilityKey struct {
 	title  [sha256.Size]byte
 }
 
+// batchDecisionKey names one title's decision in a frontend
+// VisibilityDecisions batch: the policy, the title's facts and the
+// visibility revision it was decided at.
+type batchDecisionKey struct {
+	revision uint64
+	key      visibilityKey
+}
+
 // A request remembers each set of titles it decided (request_memo.go), so
 // repeated artwork/shelf checks stay inexpensive while browse/rows/search
 // query availability_gate directly in SQL. Opening a gate starts a new
@@ -119,11 +127,33 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 			// A decision cut short by its context is not shared.
 			return decided, ctx.Err() == nil
 		}
+		// A batch decided before these point checks (frontend
+		// VisibilityDecisions) answers them when it decided every title,
+		// under the same policy, title facts and revision.
+		batch := frontend.VisibilityDecisionsFrom(ctx)
 		var decided map[core.RatingKey]bool
-		if memo, ok := discoveryMemoFrom(ctx); ok {
-			decided = memo.visibility(visibilitySet(revision, policy, keys, pending), decide)
-		} else {
-			decided, _ = decide()
+		if batch != nil {
+			decided = make(map[core.RatingKey]bool, len(pending))
+			for _, t := range pending {
+				ok, found := batch.Load(batchDecisionKey{revision: revision, key: keys[t.Key]})
+				if !found {
+					decided = nil
+					break
+				}
+				decided[t.Key] = ok
+			}
+		}
+		if decided == nil {
+			if memo, ok := discoveryMemoFrom(ctx); ok {
+				decided = memo.visibility(visibilitySet(revision, policy, keys, pending), decide)
+			} else {
+				decided, _ = decide()
+			}
+			if batch != nil && ctx.Err() == nil {
+				for _, t := range pending {
+					batch.Store(batchDecisionKey{revision: revision, key: keys[t.Key]}, decided[t.Key])
+				}
+			}
 		}
 		for _, t := range pending {
 			allowed[t.Key] = decided[t.Key]

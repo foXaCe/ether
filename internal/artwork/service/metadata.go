@@ -380,6 +380,9 @@ type artworkMetadataJob struct {
 	key     string
 	request frontend.ArtworkRequest
 	image   frontend.Image
+	// decisions holds the visibility decisions of the batch this job was
+	// prepared in (prepareJobs), for its own visibility check.
+	decisions *frontend.VisibilityDecisions
 }
 
 // result is published before done closes and is immutable afterwards.
@@ -756,7 +759,7 @@ func (q *MetadataQueue) compute(ctx context.Context, job artworkMetadataJob) art
 }
 
 func (q *MetadataQueue) hashImage(ctx context.Context, job artworkMetadataJob) (artworkMetadata, error) {
-	ctx = kitimages.TrackCachePolicy(ctx)
+	ctx = kitimages.TrackCachePolicy(frontend.WithVisibilityDecisions(ctx, job.decisions))
 	data, _, err := q.read(ctx, job.request, job.image, frontend.ArtworkTransform{})
 	if err != nil {
 		return artworkMetadata{}, err

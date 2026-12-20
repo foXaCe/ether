@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"reflect"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -172,3 +173,44 @@ func (v Visibility) VisibleTitleMask(ctx context.Context, viewer *core.User, tit
 	}
 	return visible
 }
+
+// VisibilityDecisions carries the discovery decisions of one batch check to
+// the point checks of the same titles that follow it, such as the artwork
+// metadata jobs a batch was decided for. It lives exactly as long as the work
+// it was made for: nothing outlives that work, so no decision is served after
+// it ends. Use it only where the batch is decided before its point checks
+// start; rows of a page that check their titles concurrently share nothing
+// title by title, so their reads never depend on which row asks first.
+type VisibilityDecisions struct {
+	m sync.Map
+}
+
+type visibilityDecisionsKey struct{}
+
+// WithVisibilityDecisions lets checks under ctx record and reuse decisions
+// in d.
+func WithVisibilityDecisions(ctx context.Context, d *VisibilityDecisions) context.Context {
+	if d == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, visibilityDecisionsKey{}, d)
+}
+
+// VisibilityDecisionsFrom returns the decisions attached to ctx, or nil.
+func VisibilityDecisionsFrom(ctx context.Context) *VisibilityDecisions {
+	d, _ := ctx.Value(visibilityDecisionsKey{}).(*VisibilityDecisions)
+	return d
+}
+
+// Load returns the decision recorded under key.
+func (d *VisibilityDecisions) Load(key any) (allowed, ok bool) {
+	v, ok := d.m.Load(key)
+	if !ok {
+		return false, false
+	}
+	return v.(bool), true
+}
+
+// Store records a complete decision under key. The policy chooses the key:
+// it must name everything the decision depends on.
+func (d *VisibilityDecisions) Store(key any, allowed bool) { d.m.Store(key, allowed) }
