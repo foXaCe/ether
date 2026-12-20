@@ -280,7 +280,14 @@ const (
 	routeSweepPinnedMovies  = 12         // movies after the anchor in each pinned filmography
 	routeSweepPinnedShows   = 2          // common shows in each pinned filmography
 	routeSweepUpcomingShows = 2          // common shows with an episode in the Upcoming window
+	routeSweepUnwatchedShow = 110        // a common show the measured viewer has not started at either size
+	routeSweepPagePerson    = 2000000019 // first person pinned into the people pages
+	routeSweepPageCredits   = 200        // movies per page person: more than any generated person at 10x
 )
+
+// routeSweepPagePeople are named to sort into the first, second and third
+// 40-person round of an unfiltered people page at both sizes.
+var routeSweepPagePeople = []string{"Aaa Sweep Star", "Eee Sweep Series", "Hhh Sweep Series"}
 
 func pinRouteSweepProbes(ctx context.Context, tx *sql.Tx, at int64) error {
 	var showProbe int64
@@ -340,6 +347,11 @@ func pinRouteSweepProbes(ctx context.Context, tx *sql.Tx, at int64) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_keywords(key,keyword) VALUES (?,?)`, probe.key, motif); err != nil {
 			return err
 		}
+		// The generated genres would make shows that exist only in the larger
+		// library similar enough for the anchor's post-play.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_genres WHERE key=?`, probe.key); err != nil {
+			return err
+		}
 		for _, genre := range []string{"Sweep Noir", "Sweep Satire", "Sweep Western"} {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_genres(key,genre) VALUES (?,?) ON CONFLICT DO NOTHING`, probe.key, genre); err != nil {
 				return err
@@ -361,6 +373,35 @@ func pinRouteSweepProbes(ctx context.Context, tx *sql.Tx, at int64) error {
 		ON CONFLICT(key) DO UPDATE SET fetched_at=excluded.fetched_at, pages=excluded.pages, recs=excluded.recs`,
 		int64(core.ShowKey(1)), at, strings.Join(recs, ",")); err != nil {
 		return err
+	}
+	// A detail page reads aired seasons and series evidence once when its
+	// shelves hold a show. The anchor's recommendations are all movies, so
+	// add a common show the viewer has not started: its related shelf then
+	// holds a show at both sizes.
+	unwatched := core.ShowKey(routeSweepUnwatchedShow).String()
+	if _, err := tx.ExecContext(ctx, `UPDATE catalog_crowd SET recs=recs || ',' || ? WHERE key=?`, unwatched, anchor); err != nil {
+		return err
+	}
+	// An unfiltered people page checks the 500 most credited people in name
+	// order, 40 per round, and reads series evidence in a round whose proof
+	// credits include a show. Which generated people those rounds hold
+	// differs by size, so pin one person into each round: credited on that
+	// show (more popular than their movies) and on more movies than any
+	// generated person has at 10x.
+	for i, name := range routeSweepPagePeople {
+		person := int64(routeSweepPagePerson + i)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb)
+			VALUES (?,?,?,?,'cast',?,'/p.jpg')`, int64(core.ShowKey(routeSweepUnwatchedShow)), person, name, name, i); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb)
+			SELECT key,?,?,?,'cast',?,'/p.jpg' FROM (
+				SELECT key FROM catalog_titles
+				WHERE type='movie' AND sort_title NOT LIKE 'zzzz%' AND key NOT BETWEEN ? AND ?
+				ORDER BY popularity, key LIMIT ?
+			) m`, person, name, name, i, anchor, int64(core.MovieKey(perfharness.SweepAnchorMovie+95)), routeSweepPageCredits); err != nil {
+			return err
+		}
 	}
 	// Upcoming lists episodes released since yesterday that have aired. Give
 	// the first common shows' final episode an air date a few hours ago.
@@ -390,6 +431,11 @@ func checkRouteSweepFixture(ctx context.Context, db *sql.DB, scale perfharness.S
 		{"anchor credits", "SELECT COUNT(*) FROM catalog_credits WHERE key=1000000000000101", 13},
 		{"episode probe recommendations", "SELECT COUNT(*) FROM catalog_crowd WHERE key=2000000000000001 AND recs LIKE '1000000000000114,%'", 1},
 		{"probe-only genres", "SELECT COUNT(*) FROM catalog_genres WHERE genre IN ('Sweep Noir','Sweep Satire','Sweep Western')", 6},
+		{"anchor genres", "SELECT COUNT(*) FROM catalog_genres WHERE key=1000000000000101", 3},
+		{"anchor recommends the unwatched show", "SELECT COUNT(*) FROM catalog_crowd WHERE key=1000000000000101 AND recs LIKE '%,2000000000000110'", 1},
+		{"unwatched show history", `SELECT COUNT(*) FROM state_history h JOIN auth_users u ON u.id=h.user_id
+			WHERE u.is_owner=1 AND h.rating_key BETWEEN 4000000000000000+110*10000000 AND 4000000000000000+111*10000000-1`, 0},
+		{"people page credits", "SELECT COUNT(*) FROM catalog_credits WHERE person_tmdb BETWEEN 2000000019 AND 2000000021", len(routeSweepPagePeople) * (1 + routeSweepPageCredits)},
 		{"plugin items", "SELECT COUNT(*) FROM plugin_items", scale.PluginItems},
 		{"viewers", "SELECT COUNT(*) FROM auth_users", 1 + scale.Viewers},
 		{"watch history", "SELECT COUNT(*) FROM state_history", 3 * scale.HistoryPerViewer * scale.SweepFactor},
