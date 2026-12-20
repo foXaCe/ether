@@ -21,9 +21,11 @@ func init() {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_console_favorites WHERE user_id=?`, viewerID); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT m.key FROM collections_members m
-			JOIN collections_specs s ON s.id=m.spec_id WHERE s.owner_user_id=? AND s.builtin=0 AND m.shared=1
-			AND m.key>? AND m.key<?`, viewerID, core.LocalKey(0), core.AllocatedEpisodeBase)
+		// The viewer's own collections first, then their members by spec:
+		// never the plugin key range across every collection's members.
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT m.key FROM collections_specs s
+			CROSS JOIN collections_members m WHERE s.owner_user_id=? AND s.builtin=0
+			AND m.spec_id=s.id AND m.shared=1 AND m.key>? AND m.key<?`, viewerID, core.LocalKey(0), core.AllocatedEpisodeBase)
 		if err != nil {
 			return err
 		}
