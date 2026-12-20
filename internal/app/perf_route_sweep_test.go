@@ -1442,6 +1442,9 @@ func seedRouteSweepApp(ctx context.Context, a *App, viewers []perfharness.Viewer
 	if err := a.state.Scrobble(ctx, viewer.ID, core.MovieKey(perfharness.SweepAnchorMovie)); err != nil {
 		return fmt.Errorf("recording sweep history: %w", err)
 	}
+	if err := seedRouteSweepVelaHome(ctx, a, viewer, factor); err != nil {
+		return fmt.Errorf("seeding the owner's Vela Home: %w", err)
+	}
 	if err := a.livetv.SaveOwnerGroups(ctx, []livetv.OwnerGroup{{
 		ID: "matrix-sports", Name: "Matrix sports",
 		Groups: []livetv.OwnerGroupSource{{SourceID: "matrix-guide", Name: "Sports"}},
@@ -1566,6 +1569,80 @@ func seedRouteSweepLocalFiles(ctx context.Context, a *App, dir string) error {
 		return fmt.Errorf("local files fixture matched %d of %d files", matched, len(proposals))
 	}
 	return store.DrainOnlineWork(ctx, a.db)
+}
+
+// seedRouteSweepVelaHome gives the owner's Home the content a real server's
+// Home carries besides recommendation rows: playlists that hold plugin music
+// tracks and catalogue titles, plugin tracks and films in progress, and
+// favourite Live TV channels. Their number grows with the sweep factor, so a
+// Home that loads anything once per card, playlist or channel shows up as
+// statement growth between the two sizes.
+func seedRouteSweepVelaHome(ctx context.Context, a *App, viewer perfharness.Viewer, factor int) error {
+	factor = max(factor, 1)
+	var tracks []core.RatingKey
+	rows, err := a.db.QueryContext(ctx, `SELECT seq FROM plugin_items WHERE level='track' AND seq>0 ORDER BY seq LIMIT ?`, 6*factor)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			rows.Close()
+			return err
+		}
+		tracks = append(tracks, core.PluginKey(seq))
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	if len(tracks) < 6*factor {
+		return fmt.Errorf("the sweep has %d plugin tracks, need %d", len(tracks), 6*factor)
+	}
+	// Two playlists at 1x and eleven at 10x, each mixing three tracks and
+	// one film, as a household's music and film playlists do.
+	playlists := 1 + factor
+	for n := range playlists {
+		items := []core.RatingKey{core.MovieKey(perfharness.SweepAnchorMovie + int64(n) + 1)}
+		for k := range 3 {
+			items = append(items, tracks[(n*3+k)%len(tracks)])
+		}
+		if _, err := a.state.Create(ctx, viewer.ID, fmt.Sprintf("Sweep mix %02d", n+1), items); err != nil {
+			return err
+		}
+	}
+	// Tracks and films in progress: three of each at 1x, thirty at 10x.
+	for n := range 3 * factor {
+		if err := a.state.Progress(ctx, viewer.ID, tracks[len(tracks)-1-n], time.Minute, 4*time.Minute, "paused"); err != nil {
+			return err
+		}
+		if err := a.state.Progress(ctx, viewer.ID, core.MovieKey(perfharness.SweepAnchorMovie+int64(100+n)), 20*time.Minute, 2*time.Hour, "paused"); err != nil {
+			return err
+		}
+	}
+	if a.livetv == nil || a.favorites == nil {
+		return nil
+	}
+	owner, err := a.users.PolicyUser(ctx, viewer.ID)
+	if err != nil || owner == nil {
+		return errors.Join(err, errors.New("the sweep owner is missing"))
+	}
+	var channels []string
+	rows, err = a.db.QueryContext(ctx, `SELECT id FROM livetv_channels ORDER BY id LIMIT ?`, 2*factor)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		channels = append(channels, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	return a.favorites.SyncPlexChannels(ctx, owner, channels)
 }
 
 // publishRouteSweepPluginShelves publishes every viewer's shelf policy for
