@@ -40,6 +40,7 @@ var showAiredAlwaysSQL = strconv.FormatInt(showAiredAlways, 10)
 var showAiredSchema = `
 CREATE TABLE catalog_show_aired(key BIGINT PRIMARY KEY, aired_at BIGINT);
 CREATE INDEX catalog_show_aired_at ON catalog_show_aired(aired_at,key) WHERE aired_at IS NOT NULL;
+CREATE INDEX catalog_show_aired_never ON catalog_show_aired(key) WHERE aired_at IS NULL;
 CREATE VIEW catalog_show_aired_source AS
  SELECT t.key, CASE WHEN t.manual_type<>'' THEN ` + showAiredAlwaysSQL + ` ELSE COALESCE((SELECT MIN(v) FROM (
   SELECT NULLIF(t.last_air_ts,0) AS v

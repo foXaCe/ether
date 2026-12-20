@@ -343,7 +343,11 @@ type tallyShape struct {
 	first  []any
 	names  sortNameRange
 	ranked bool
-	lo, hi int
+	// airedShows is a series scope under the date fallback's "has aired"
+	// gate (GateShowAired): outside its exceptions (tallyUnsettled) every
+	// tally series passes it.
+	airedShows bool
+	lo, hi     int
 }
 
 // tallyShape reports whether f's predicate, outside the titles tallyTotal
@@ -353,10 +357,13 @@ type tallyShape struct {
 // is counted directly.
 func (c *Catalog) tallyShape(f core.Filter) (tallyShape, bool) {
 	var s tallyShape
-	if f.GateShowAired && f.Type != core.TypeMovie {
-		// Even older shows can fail this child predicate. Count the exact
-		// browse predicate instead of correcting a time-bounded tally.
-		return s, false
+	if f.GateShowAired && f.Type != core.TypeMovie && f.ShowGateCutoff != 0 {
+		// An older series passes once catalog_show_aired's instant has
+		// passed; the others are re-checked by the predicate itself.
+		if ready, err := store.Applied(context.Background(), c.db, showAiredComponent, showAiredVersion); err != nil || !ready {
+			return s, false
+		}
+		s.airedShows = true
 	}
 	switch f.Type {
 	case core.TypeMovie, core.TypeShow:
@@ -767,6 +774,17 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 			unsettledArgs = append(unsettledArgs, typ)
 		}
 		unsettledArgs = append(unsettledArgs, baseCutoff)
+	}
+	if s.airedShows {
+		// The gate reads its own premiere window for series released
+		// within it; a series airing within the hour (or later) may already
+		// pass at the request's clock; one without an airing fact has not.
+		now := c.now().Unix()
+		airedCutoff := min(now, gateNowTS(f, now)) - int64(time.Hour/time.Second)
+		unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE type='show' AND released_ts>?`,
+			`SELECT key FROM catalog_show_aired WHERE aired_at>?`,
+			`SELECT key FROM catalog_show_aired WHERE aired_at IS NULL`)
+		unsettledArgs = append(unsettledArgs, f.ShowGateCutoff, airedCutoff)
 	}
 	for _, hidden := range []struct {
 		kind string
