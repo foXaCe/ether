@@ -323,15 +323,26 @@ func (c *sqliteConn) prepare(ctx context.Context, owner *stmtConn, query string,
 	}
 	prepared, err := prepare(query)
 	// An online upgrade builds some indexes after the server listens. A
-	// statement pinned to one of them runs without the pin until it exists.
-	// The unpinned statement is not cached, so the pin returns with the index.
+	// statement pinned to one of them runs on the index that served its role
+	// before (RegisterIndexFallback), or without a pin, until it exists. That
+	// statement is not cached, so the pin returns with the index.
 	text := query
 	for attempt := 0; err != nil && attempt < 8; attempt++ {
-		unpinned, ok := c.gate.withoutPendingHint(text, err)
+		pinned, stripped, ok := c.gate.withoutPendingHint(text, err)
 		if !ok {
 			break
 		}
-		text = unpinned
+		if pinned != "" {
+			if prepared, err = prepare(pinned); err == nil {
+				return stmtHold{owner: owner, conn: c, query: query, inner: prepared, kind: kind, transient: true}, nil
+			}
+			if _, _, pending := c.gate.withoutPendingHint(pinned, err); pending {
+				// The fallback is still to be built as well.
+				text = pinned
+				continue
+			}
+		}
+		text = stripped
 		if prepared, err = prepare(text); err == nil {
 			return stmtHold{owner: owner, conn: c, query: query, inner: prepared, kind: kind, transient: true}, nil
 		}

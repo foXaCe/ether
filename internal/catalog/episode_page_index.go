@@ -107,4 +107,34 @@ CREATE INDEX catalog_episode_parent_airing ON catalog_titles(show_key, released_
  WHERE type='episode' AND adult=0 AND season>0 AND release_known=1;
 `)
 	store.Register(component, 1, schema.String())
+	for index, fallback := range episodeParentOrderFallbacks() {
+		store.RegisterIndexFallback(index, fallback)
+	}
+}
+
+// episodeParentOrderFallbacks maps each index of catalog_episode_parent_order
+// to the index the release before it had for the same readers. An online
+// upgrade builds these 54 indexes after the server listens, one writer turn
+// each; until one exists, its readers keep the old index (store's
+// RegisterIndexFallback) rather than a plan from statistics alone, which can
+// walk every stored episode and re-check its series. Each fallback is led by
+// the same equality columns, and a partial one only by conditions its
+// readers always state, so the plan still seeks: one series or season for
+// the parent orders, the type and adult prefix for the release order, one
+// series for the airing check. A parent order then sorts one series'
+// episodes. The key walk reads the episode key range by primary key.
+func episodeParentOrderFallbacks() map[string]string {
+	m := map[string]string{
+		"catalog_episode_release_asc":      "catalog_plex_release_page_asc",
+		"catalog_episode_release_desc":     "catalog_plex_release_page_desc",
+		"catalog_episode_count_keys":       store.NotIndexed,
+		"catalog_episode_parent_count":     "catalog_titles_show",
+		"catalog_episode_parent_admission": "catalog_titles_type_key_page",
+		"catalog_episode_parent_airing":    "catalog_latest_show_episode",
+	}
+	for _, order := range episodeScopedOrders {
+		m[order.index+"_by_show"] = "catalog_plex_show_order"
+		m[order.index+"_by_season"] = "catalog_titles_show"
+	}
+	return m
 }
