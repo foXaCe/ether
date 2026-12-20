@@ -821,8 +821,11 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 			WHERE t.collection_id>0 AND `+memberWhere, args...).Scan(&total)
 		return items, total, err
 	}
+	// The member proof seeks the franchise's own movies. Left to itself,
+	// SQLite walks the released-movie range for every franchise instead.
 	where := ` WHERE f.member_count>=2 AND EXISTS (
-		SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (` + memberWhere + `)
+		SELECT 1 FROM catalog_titles t` + c.indexedBy("catalog_franchise_member_order") + `
+		WHERE t.collection_id>0 AND t.collection_id=f.collection_id AND (` + memberWhere + `)
 		LIMIT 1 OFFSET 0
 	)`
 	var total int
