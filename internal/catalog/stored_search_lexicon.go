@@ -119,6 +119,13 @@ func (c *Catalog) StoredSearchReady(ctx context.Context) bool {
 	if c.storedSearchReady.Load() {
 		return true
 	}
+	// Searches that ask at the same time (a page's parallel search hubs)
+	// share one read: once it finds the index ready, the rest need none.
+	c.storedSearchReadyMu.Lock()
+	defer c.storedSearchReadyMu.Unlock()
+	if c.storedSearchReady.Load() {
+		return true
+	}
 	var pending int
 	if err := c.metadataReader(ctx).QueryRowContext(ctx, "SELECT pending FROM catalog_search_lexicon_progress WHERE id=1").Scan(&pending); err != nil || pending != 0 {
 		return false

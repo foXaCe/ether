@@ -293,12 +293,7 @@ func (s *Service) repairMappings() {
 		case <-s.ctx.Done():
 			return false, false
 		case k := <-s.priority:
-			s.mu.Lock()
-			delete(s.prioQueued, k)
-			s.mu.Unlock()
-			if s.o.Token != nil && s.o.Token() != "" {
-				s.queueRepair(k)
-			}
+			s.takePriority(k)
 			return true, true
 		default:
 			return false, true
@@ -339,12 +334,7 @@ func (s *Service) repairMappings() {
 			case <-s.ctx.Done():
 				return
 			case k := <-s.priority:
-				s.mu.Lock()
-				delete(s.prioQueued, k)
-				s.mu.Unlock()
-				if s.o.Token != nil && s.o.Token() != "" {
-					s.queueRepair(k)
-				}
+				s.takePriority(k)
 			}
 			if !sleep(interval) {
 				return
@@ -367,9 +357,7 @@ func (s *Service) repairMappings() {
 				return
 			case k := <-s.priority:
 				timer.Stop()
-				s.mu.Lock()
-				delete(s.prioQueued, k)
-				s.mu.Unlock()
+				s.takePriority(k)
 			case <-timer.C:
 			}
 			continue
@@ -424,10 +412,11 @@ func (s *Service) busyLocked() {
 	}
 }
 
-// settledLocked closes the idle signal once nothing is queued and no
-// bounded lookup (GUID or credits) is still running; s.mu is held.
+// settledLocked closes the idle signal once nothing is queued (for a worker
+// or for priority repair) and no bounded lookup (GUID or credits) is still
+// running; s.mu is held.
 func (s *Service) settledLocked() {
-	if len(s.pending) == 0 && len(s.flights) == 0 && len(s.creditFlights) == 0 && s.idleSignal != nil {
+	if len(s.pending) == 0 && len(s.prioQueued) == 0 && len(s.flights) == 0 && len(s.creditFlights) == 0 && s.idleSignal != nil {
 		close(s.idleSignal)
 		s.idleSignal = nil
 	}
@@ -545,14 +534,29 @@ func (s *Service) enqueuePriority(k core.RatingKey) {
 		return
 	}
 	s.prioQueued[k] = true
+	s.busyLocked()
 	s.mu.Unlock()
 	select {
 	case s.priority <- k:
 	default:
 		s.mu.Lock()
 		delete(s.prioQueued, k)
+		s.settledLocked()
 		s.mu.Unlock()
 	}
+}
+
+// takePriority hands a priority key to a worker, when Plex is signed in,
+// before it leaves the priority set, so the service never looks idle
+// between the two.
+func (s *Service) takePriority(k core.RatingKey) {
+	if s.o.Token != nil && s.o.Token() != "" {
+		s.queueRepair(k)
+	}
+	s.mu.Lock()
+	delete(s.prioQueued, k)
+	s.settledLocked()
+	s.mu.Unlock()
 }
 
 // queueRepair marks k for forced re-verification and sends it to a worker. It

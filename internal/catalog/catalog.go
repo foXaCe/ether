@@ -324,16 +324,17 @@ type Catalog struct {
 	refreshMiss   map[string]refreshFailure
 
 	// hydrating holds the TMDB refreshes running behind reads (hydrate.go).
-	hydrationHold      hydrationHold // no refresh starts before the server listens (hydration_hold.go)
-	storedSearchReady  atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
-	hydrateMu          sync.Mutex
-	hydrating          map[string]*hydration
-	hydrationChanged   chan struct{}                // hydrateMu; wakes viewers queued for admission
-	seasonRepairAfter  map[int64]time.Time          // hydrateMu; cooldown for season-summary repair
-	seasonLoaded       map[int64]refreshFailure     // hydrateMu; short discovery cooldown
-	seasonLoading      map[int64]*hydration         // hydrateMu; orchestration never holds a provider slot
-	orderedSeasonLoads map[orderFetchKey]*hydration // hydrateMu; alternate-order discovery
-	coldSeasonLoads    map[int64]*hydration         // hydrateMu; a shared explicit fill per show
+	hydrationHold       hydrationHold // no refresh starts before the server listens (hydration_hold.go)
+	storedSearchReady   atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
+	storedSearchReadyMu sync.Mutex    // one readiness read at a time
+	hydrateMu           sync.Mutex
+	hydrating           map[string]*hydration
+	hydrationChanged    chan struct{}                // hydrateMu; wakes viewers queued for admission
+	seasonRepairAfter   map[int64]time.Time          // hydrateMu; cooldown for season-summary repair
+	seasonLoaded        map[int64]refreshFailure     // hydrateMu; short discovery cooldown
+	seasonLoading       map[int64]*hydration         // hydrateMu; orchestration never holds a provider slot
+	orderedSeasonLoads  map[orderFetchKey]*hydration // hydrateMu; alternate-order discovery
+	coldSeasonLoads     map[int64]*hydration         // hydrateMu; a shared explicit fill per show
 
 	trendFlights flight.Group[string, trendSnapshot]
 	listMu       sync.Mutex
