@@ -194,9 +194,11 @@ CREATE TRIGGER state_completed_year_ancestry AFTER INSERT OR DELETE OR UPDATE OF
 // that a title in a boundary range might contribute no change.
 const completedLocalYearQuery = `
 WITH boundary(title_key) AS (
- SELECT title_key FROM state_completed_year_event WHERE user_id=? AND viewed_at>=? AND viewed_at<? AND title_key<>0
- UNION
- SELECT title_key FROM state_completed_year_event WHERE user_id=? AND viewed_at>=? AND viewed_at<? AND title_key<>0
+ SELECT DISTINCT title_key FROM (
+  SELECT title_key FROM state_completed_year_event WHERE user_id=? AND viewed_at>=? AND viewed_at<? AND title_key<>0
+  UNION ALL
+  SELECT title_key FROM state_completed_year_event WHERE user_id=? AND viewed_at>=? AND viewed_at<? AND title_key<>0
+ ) edges
 ), changes AS (
  SELECT b.title_key,
   CASE WHEN EXISTS(SELECT 1 FROM state_completed_year_event e

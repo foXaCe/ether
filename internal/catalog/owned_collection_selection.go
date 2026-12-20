@@ -20,6 +20,9 @@ type OwnedCollectionSelection struct {
 	scoped        bool
 	now, owner    int64
 	typ           core.MediaType
+	// scopeTotal answers a scoped total from the maintained scope counts.
+	// ok is false when the scope is not a catalogue tally shape.
+	scopeTotal func(ctx context.Context, witness string, witnessArgs []any, now int64) (total int, ok bool, err error)
 }
 
 func (s *OwnedCollectionSelection) order(ctx context.Context) string {
@@ -39,7 +42,13 @@ func (c *Catalog) ScopedOwnedCollectionSelection(ctx context.Context, owner int6
 	if err != nil {
 		return nil, err
 	}
-	return newOwnedCollectionSelection(c.db, c.now(), owner, typ, where, args), nil
+	selection := newOwnedCollectionSelection(c.db, c.now(), owner, typ, where, args)
+	// The same filter collectionMemberPredicate compiled.
+	paged := c.viewerPaging(ctx, normalizeConsoleFilter(filter))
+	selection.scopeTotal = func(ctx context.Context, witness string, witnessArgs []any, now int64) (int, bool, error) {
+		return c.collectionScopeTotal(ctx, owner, typ, paged, witness, witnessArgs, now)
+	}
+	return selection, nil
 }
 
 func newOwnedCollectionSelection(db *sql.DB, now time.Time, owner int64, typ core.MediaType, scope string, scopeArgs []any) *OwnedCollectionSelection {
@@ -92,8 +101,19 @@ func (s *OwnedCollectionSelection) Page(ctx context.Context, visibleExceptions [
 	where += ")"
 	var total int
 	if s.scoped {
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)`+where, s.args...).Scan(&total); err != nil {
-			return nil, 0, err
+		counted := false
+		if s.scopeTotal != nil {
+			// The base arguments are the owner and the two type binds.
+			n, ok, err := s.scopeTotal(ctx, s.witness, s.args[3:], s.now)
+			if err != nil {
+				return nil, 0, err
+			}
+			total, counted = n+len(visibleExceptions), ok
+		}
+		if !counted {
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)`+where, s.args...).Scan(&total); err != nil {
+				return nil, 0, err
+			}
 		}
 	} else {
 		typ, mixed := s.typ, core.MediaType("mixed")

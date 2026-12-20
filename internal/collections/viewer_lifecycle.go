@@ -13,9 +13,10 @@ import (
 // them (owner_user_id 0 is a server-owned collection). A merge hands
 // their collections to the surviving viewer.
 func init() {
-	// Updating a spec's owner moves its release projection and applies the
-	// corresponding decrement and increment to the owners' cumulative counts.
-	tables := []string{"collections_specs", "collections_console_favorites", "collections_release_projection", "collections_release_totals"}
+	// Updating a spec's owner moves its release and scope projections and
+	// applies the corresponding decrement and increment to the owners' counts.
+	tables := []string{"collections_specs", "collections_console_favorites", "collections_release_projection", "collections_release_totals",
+		"collections_scope_projection", "collections_scope_totals"}
 	store.RegisterViewerPurge("collections", tables, func(ctx context.Context, tx *sql.Tx, viewerID int64) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_console_favorites WHERE user_id=?`, viewerID); err != nil {
 			return err

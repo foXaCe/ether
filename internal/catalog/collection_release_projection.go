@@ -21,7 +21,7 @@ func RegisterCollectionReleaseProjection() {
 	store.RegisterLocalTable("collections_release_lock")
 	store.RegisterRestore(component, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return rebuildCollectionReleaseProjection, nil
-	}, "collections_release_projection", "collections_release_totals")
+	}, "collections_release_projection", "collections_release_totals", "collections_scope_projection", "collections_scope_totals")
 	const schema = `
 CREATE TABLE collections_release_projection(id BIGINT PRIMARY KEY,owner_user_id BIGINT NOT NULL,browse_type TEXT NOT NULL,release_at BIGINT);
 CREATE TABLE collections_release_totals(owner_user_id BIGINT NOT NULL,browse_type TEXT NOT NULL,release_at BIGINT NOT NULL,total BIGINT NOT NULL,
@@ -38,14 +38,7 @@ CREATE VIEW collections_release_source AS
   WHERE cm.spec_id=s.id AND t.adult=0
  ) END AS release_at FROM collections_specs s;
 `
-	refresh := func(predicate string) string {
-		return `INSERT INTO collections_release_projection
- SELECT id,owner_user_id,browse_type,release_at FROM collections_release_source WHERE ` + predicate + `
- ON CONFLICT(id) DO UPDATE SET owner_user_id=excluded.owner_user_id,browse_type=excluded.browse_type,release_at=excluded.release_at
- WHERE collections_release_projection.owner_user_id IS DISTINCT FROM excluded.owner_user_id
- OR collections_release_projection.browse_type IS DISTINCT FROM excluded.browse_type
- OR collections_release_projection.release_at IS DISTINCT FROM excluded.release_at;`
-	}
+	refresh := collectionReleaseRefresh
 	// Create the break at the affected timestamp, then shift the suffix.
 	// Keep only breakpoints that still have a collection entering there.
 	delta := func(record, operation string) string {
@@ -72,7 +65,7 @@ CREATE VIEW collections_release_source AS
 		return sql.String()
 	}
 	add, remove := delta("new", "+1"), delta("old", "-1")
-	const removeSpec = "DELETE FROM collections_release_projection WHERE id=old.id;"
+	const removeSpec = collectionReleaseRemoveSpec
 	const specColumns = "owner_user_id,browse_type,browse_mode,last_built_at,build_hash"
 	memberRefresh := func(key string) string {
 		return "id IN (SELECT spec_id FROM collections_members WHERE key=" + key + ")"
@@ -91,17 +84,14 @@ CREATE TRIGGER collections_release_member_add AFTER INSERT ON collections_member
 CREATE TRIGGER collections_release_member_remove AFTER DELETE ON collections_members BEGIN ` + refresh("id=old.spec_id") + ` END;
 CREATE TRIGGER collections_release_member_change AFTER UPDATE OF spec_id,key ON collections_members BEGIN ` + refresh("id IN (old.spec_id,new.spec_id)") + ` END;
 `
-	for _, row := range []struct{ table, update, change string }{
-		{"catalog_titles", "type,adult,released_ts", "old.type IS DISTINCT FROM new.type OR old.adult IS DISTINCT FROM new.adult OR old.released_ts IS DISTINCT FROM new.released_ts"},
-		{"catalog_home_release", "checked,earliest_ts", "(old.checked=0) IS DISTINCT FROM (new.checked=0) OR old.earliest_ts IS DISTINCT FROM new.earliest_ts"},
-	} {
+	for _, row := range collectionReleaseCatalogRows(false) {
 		prefix := "collections_release_" + row.table
 		sqlite += "CREATE TRIGGER " + prefix + "_add AFTER INSERT ON " + row.table + " BEGIN " + refresh(memberRefresh("new.key")) + " END;\n"
 		sqlite += "CREATE TRIGGER " + prefix + "_remove AFTER DELETE ON " + row.table + " BEGIN " + refresh(memberRefresh("old.key")) + " END;\n"
 		sqlite += "CREATE TRIGGER " + prefix + "_change AFTER UPDATE OF " + row.update + " ON " + row.table + " WHEN " + row.change + " BEGIN " + refresh(memberRefresh("new.key")) + " END;\n"
 	}
 	store.Register(component, 1, sqlite+refresh("true"))
-	const lock = "SELECT id INTO locked FROM collections_release_lock WHERE id=1 FOR UPDATE;"
+	const lock = collectionReleaseLock
 	pg := `
 LOCK TABLE catalog_titles, catalog_home_release, collections_specs, collections_members IN SHARE ROW EXCLUSIVE MODE;
 ` + schema + removeProjectionIndex + `
@@ -149,6 +139,38 @@ CREATE TRIGGER collections_release_catalog_home AFTER INSERT OR DELETE OR UPDATE
  FOR EACH ROW EXECUTE FUNCTION collections_release_catalog_refresh();
 `
 	store.RegisterDialect(component, 1, store.Postgres, pg+refresh("true"))
+	registerCollectionScope()
+}
+
+func collectionReleaseRefresh(predicate string) string {
+	return `INSERT INTO collections_release_projection
+ SELECT id,owner_user_id,browse_type,release_at FROM collections_release_source WHERE ` + predicate + `
+ ON CONFLICT(id) DO UPDATE SET owner_user_id=excluded.owner_user_id,browse_type=excluded.browse_type,release_at=excluded.release_at
+ WHERE collections_release_projection.owner_user_id IS DISTINCT FROM excluded.owner_user_id
+ OR collections_release_projection.browse_type IS DISTINCT FROM excluded.browse_type
+ OR collections_release_projection.release_at IS DISTINCT FROM excluded.release_at;`
+}
+
+const (
+	collectionReleaseRemoveSpec = "DELETE FROM collections_release_projection WHERE id=old.id;"
+	collectionReleaseLock       = "SELECT id INTO locked FROM collections_release_lock WHERE id=1 FOR UPDATE;"
+)
+
+type collectionReleaseCatalogRow struct{ table, update, change string }
+
+// collectionReleaseCatalogRows are the catalogue writes that refresh the
+// collections holding the written title. With scope, titles also refresh on
+// the flags the scope projection reads.
+func collectionReleaseCatalogRows(scope bool) []collectionReleaseCatalogRow {
+	title := collectionReleaseCatalogRow{"catalog_titles", "type,adult,released_ts",
+		"old.type IS DISTINCT FROM new.type OR old.adult IS DISTINCT FROM new.adult OR old.released_ts IS DISTINCT FROM new.released_ts"}
+	if scope {
+		title.update = "type,browsable,adult,release_known,released_ts"
+		title.change += " OR old.browsable IS DISTINCT FROM new.browsable OR old.release_known IS DISTINCT FROM new.release_known"
+	}
+	return []collectionReleaseCatalogRow{title,
+		{"catalog_home_release", "checked,earliest_ts", "(old.checked=0) IS DISTINCT FROM (new.checked=0) OR old.earliest_ts IS DISTINCT FROM new.earliest_ts"},
+	}
 }
 
 // rebuildCollectionReleaseProjection is shared with logical restore and the
@@ -162,7 +184,7 @@ func rebuildCollectionReleaseProjection(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	return nil
+	return rebuildCollectionScope(ctx, tx)
 }
 
 func rebuildCollectionReleaseAfterTierSwap(ctx context.Context, tx *sql.Tx) error {
