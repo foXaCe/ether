@@ -349,6 +349,19 @@ func pinRouteSweepProbes(ctx context.Context, tx *sql.Tx, at int64) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET runtime_sec=7140 WHERE key=?`, anchor); err != nil {
 		return err
 	}
+	// The episode probe belongs to the first show, which has no stored
+	// recommendations, so its post-play fell back to the viewer's model and
+	// picked titles only the larger library has. Give it twelve movies from
+	// the anchor's block the measured viewer has not watched at either size.
+	var recs []string
+	for _, n := range []int64{114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 126, 127} {
+		recs = append(recs, core.MovieKey(n).String())
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_crowd(key,fetched_at,pages,recs) VALUES (?,?,1,?)
+		ON CONFLICT(key) DO UPDATE SET fetched_at=excluded.fetched_at, pages=excluded.pages, recs=excluded.recs`,
+		int64(core.ShowKey(1)), at, strings.Join(recs, ",")); err != nil {
+		return err
+	}
 	// Upcoming lists episodes released since yesterday that have aired. Give
 	// the first common shows' final episode an air date a few hours ago.
 	for n := 1; n <= routeSweepUpcomingShows; n++ {
@@ -375,6 +388,7 @@ func checkRouteSweepFixture(ctx context.Context, db *sql.DB, scale perfharness.S
 		{"anchor person credits", "SELECT COUNT(*) FROM catalog_credits WHERE person_tmdb=2000000000 AND kind='cast'", 96},
 		{"pinned probe credits", "SELECT COUNT(*) FROM catalog_credits WHERE person_tmdb BETWEEN 2000000001 AND 2000000018", 18 * (1 + routeSweepPinnedMovies + routeSweepPinnedShows)},
 		{"anchor credits", "SELECT COUNT(*) FROM catalog_credits WHERE key=1000000000000101", 13},
+		{"episode probe recommendations", "SELECT COUNT(*) FROM catalog_crowd WHERE key=2000000000000001 AND recs LIKE '1000000000000114,%'", 1},
 		{"probe-only genres", "SELECT COUNT(*) FROM catalog_genres WHERE genre IN ('Sweep Noir','Sweep Satire','Sweep Western')", 6},
 		{"plugin items", "SELECT COUNT(*) FROM plugin_items", scale.PluginItems},
 		{"viewers", "SELECT COUNT(*) FROM auth_users", 1 + scale.Viewers},
