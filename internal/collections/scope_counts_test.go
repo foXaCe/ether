@@ -48,6 +48,14 @@ func TestScopedCollectionTotalFollowsWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// PostgreSQL folds the maintained tables after commit; reads stay exact
+	// through the pending correction, but the tables are folded to edit them.
+	fold := func() {
+		t.Helper()
+		if err := cat.FoldCommittedCounters(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 	const viewer, other = 7, 8
 	exec(`INSERT INTO collections_specs(id,owner_user_id,spec_json,browse_mode,browse_type,last_built_at,build_hash) VALUES
 		(1,0,'{}',1,'movie',1,'b'),(2,0,'{}',1,'movie',1,'b'),(3,0,'{}',1,'movie',1,'b'),(4,0,'{}',1,'mixed',1,'b'),
@@ -86,6 +94,7 @@ func TestScopedCollectionTotalFollowsWrites(t *testing.T) {
 	check("seeded", 0, 3)
 
 	// The counts are read, not recounted: a wrong maintained count shows.
+	fold()
 	exec(`UPDATE collections_scope_totals SET n=n+100 WHERE owner_user_id=0 AND browse_type='movie' AND member_type='movie'`)
 	if got := total(0, false); got != 103 {
 		t.Fatalf("total=%d after adding 100 to the maintained count, want 103", got)
@@ -114,6 +123,7 @@ func TestScopedCollectionTotalFollowsWrites(t *testing.T) {
 	check("deleted", viewer, 6)
 	exec(`DELETE FROM catalog_titles WHERE key=?`, core.MovieKey(2))
 	check("title deleted", viewer, 5) // 4 keeps only its series member
+	fold()
 	var rows int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM collections_scope_totals WHERE owner_user_id=?`, other).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("the other viewer kept %d count rows (err %v)", rows, err)
@@ -157,6 +167,14 @@ func TestScopedCollectionTotalFollowsSeriesAiring(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// PostgreSQL folds the maintained tables after commit; reads stay exact
+	// through the pending correction, but the tables are folded to edit them.
+	fold := func() {
+		t.Helper()
+		if err := cat.FoldCommittedCounters(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The gate's premiere evidence; this package does not install it.
 	exec(`CREATE TABLE IF NOT EXISTS availability_releases(rating_key BIGINT NOT NULL, state TEXT NOT NULL)`)
 	exec(`INSERT INTO collections_specs(id,owner_user_id,spec_json,browse_mode,browse_type,last_built_at,build_hash) VALUES
@@ -187,6 +205,7 @@ func TestScopedCollectionTotalFollowsSeriesAiring(t *testing.T) {
 	}
 	// Only the first series has aired: 1.
 	check("seeded", 1)
+	fold()
 	exec(`UPDATE collections_scope_totals SET n=n+100 WHERE owner_user_id=0 AND browse_type='show' AND member_type='aired_show'`)
 	if got := total(false); got != 101 {
 		t.Fatalf("total=%d after adding 100 to the maintained aired count, want 101", got)
@@ -206,6 +225,7 @@ func TestScopedCollectionTotalFollowsSeriesAiring(t *testing.T) {
 	check("an episode moved into the last hour", 4)
 	exec(`UPDATE catalog_titles SET released_ts=? WHERE key=?`, future.Unix(), core.EpisodeKey(2, 1, 1))
 	check("second series no longer aired", 3) // 4 keeps the third series
+	fold()
 	var stale int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_show_aired a JOIN catalog_show_aired_source s ON s.key=a.key WHERE a.aired_at IS DISTINCT FROM s.aired_at`).Scan(&stale); err != nil || stale != 0 {
 		t.Fatalf("%d series hold a stale airing (err %v)", stale, err)
