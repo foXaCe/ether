@@ -32,12 +32,12 @@ import (
 // number of collections.
 const (
 	collectionScopeComponent = "collections_release_counts"
-	collectionScopeVersion   = 2
-	// Version 3 adds aired_show_at: the instant a collection enters a series
+	collectionScopeVersion   = 4
+	// Version 5 adds aired_show_at: the instant a collection enters a series
 	// library whose date fallback admits only series that have aired
 	// (catalog_show_aired), and the indexes that list the collections whose
 	// membership witness can fail (collectionScopeExceptions).
-	collectionScopeAiredVersion = 3
+	collectionScopeAiredVersion = 5
 )
 
 func collectionScopeAt(typ string) string {
@@ -150,17 +150,23 @@ func collectionScopeCounted(aired bool) string {
 	return counted
 }
 
-// collectionScopeTriggers replaces the release projection's refresh
-// triggers. Each refresh is followed by the scope refresh of the same
-// collections. Members also refresh on a shared flag change, and titles on
-// the browsable and release-known flags the scope reads.
+// collectionScopeTriggersSQLite keeps the scope rows with the release
+// projection's. A collection's own writes refresh both at once. Member,
+// title and airing writes queue the collections they reach
+// (collections_release_spec_pending), and the commit work refreshes each
+// queued collection once (collectionReleaseSpecRefreshes). Members also
+// queue on a shared flag change, and titles on the browsable and
+// release-known flags the scope reads.
 func collectionScopeTriggersSQLite(aired bool) string {
 	both := func(predicate string) string {
 		return collectionReleaseRefresh(predicate) + collectionScopeRefresh(predicate, aired)
 	}
 	const specColumns = "owner_user_id,browse_type,browse_mode,last_built_at,build_hash"
-	memberRefresh := func(key string) string {
-		return "id IN (SELECT spec_id FROM collections_members WHERE key=" + key + ")"
+	queue := func(spec string) string {
+		return "INSERT INTO collections_release_spec_pending(spec_id) VALUES(" + spec + ")" + sqliteQueueSpecConflict
+	}
+	queueMembers := func(key string) string {
+		return "INSERT INTO collections_release_spec_pending(spec_id) SELECT spec_id FROM collections_members WHERE key=" + key + sqliteQueueSpecConflict
 	}
 	var out strings.Builder
 	for _, name := range []string{
@@ -169,6 +175,7 @@ func collectionScopeTriggersSQLite(aired bool) string {
 		"collections_release_catalog_titles_add", "collections_release_catalog_titles_remove", "collections_release_catalog_titles_change",
 		"collections_release_catalog_home_release_add", "collections_release_catalog_home_release_remove", "collections_release_catalog_home_release_change",
 		"collections_scope_add", "collections_scope_remove", "collections_scope_change",
+		"collections_scope_aired_add", "collections_scope_aired_remove", "collections_scope_aired_change",
 	} {
 		out.WriteString("DROP TRIGGER IF EXISTS " + name + ";\n")
 	}
@@ -180,32 +187,34 @@ CREATE TRIGGER collections_scope_change AFTER UPDATE ON collections_scope_projec
 CREATE TRIGGER collections_release_spec_add AFTER INSERT ON collections_specs BEGIN ` + both("id=new.id") + ` END;
 CREATE TRIGGER collections_release_spec_change AFTER UPDATE OF ` + specColumns + ` ON collections_specs BEGIN ` + both("id=new.id") + ` END;
 CREATE TRIGGER collections_release_spec_remove AFTER DELETE ON collections_specs BEGIN ` + collectionReleaseRemoveSpec + collectionScopeRemove + ` END;
-CREATE TRIGGER collections_release_member_add AFTER INSERT ON collections_members BEGIN ` + both("id=new.spec_id") + ` END;
-CREATE TRIGGER collections_release_member_remove AFTER DELETE ON collections_members BEGIN ` + both("id=old.spec_id") + ` END;
-CREATE TRIGGER collections_release_member_change AFTER UPDATE OF spec_id,key,shared ON collections_members BEGIN ` + both("id IN (old.spec_id,new.spec_id)") + ` END;
+CREATE TRIGGER collections_release_member_add AFTER INSERT ON collections_members BEGIN ` + queue("new.spec_id") + ` END;
+CREATE TRIGGER collections_release_member_remove AFTER DELETE ON collections_members BEGIN ` + queue("old.spec_id") + ` END;
+CREATE TRIGGER collections_release_member_change AFTER UPDATE OF spec_id,key,shared ON collections_members BEGIN ` + queue("old.spec_id") + queue("new.spec_id") + ` END;
 `)
 	for _, row := range collectionReleaseCatalogRows(true) {
 		prefix := "collections_release_" + row.table
-		out.WriteString("CREATE TRIGGER " + prefix + "_add AFTER INSERT ON " + row.table + " BEGIN " + both(memberRefresh("new.key")) + " END;\n")
-		out.WriteString("CREATE TRIGGER " + prefix + "_remove AFTER DELETE ON " + row.table + " BEGIN " + both(memberRefresh("old.key")) + " END;\n")
-		out.WriteString("CREATE TRIGGER " + prefix + "_change AFTER UPDATE OF " + row.update + " ON " + row.table + " WHEN " + row.change + " BEGIN " + both(memberRefresh("new.key")) + " END;\n")
+		out.WriteString("CREATE TRIGGER " + prefix + "_add AFTER INSERT ON " + row.table + " BEGIN " + queueMembers("new.key") + " END;\n")
+		out.WriteString("CREATE TRIGGER " + prefix + "_remove AFTER DELETE ON " + row.table + " BEGIN " + queueMembers("old.key") + " END;\n")
+		out.WriteString("CREATE TRIGGER " + prefix + "_change AFTER UPDATE OF " + row.update + " ON " + row.table + " WHEN " + row.change + " BEGIN " + queueMembers("new.key") + " END;\n")
 	}
 	if aired {
 		// A series' airing reaches the collections that hold it. Only the
-		// commit work of the title writes changes catalog_show_aired, so
-		// these compile into that work and not into each title write.
-		scope := func(key string) string { return collectionScopeRefresh(memberRefresh(key), true) }
-		out.WriteString(`DROP TRIGGER IF EXISTS collections_scope_aired_add;
-DROP TRIGGER IF EXISTS collections_scope_aired_remove;
-DROP TRIGGER IF EXISTS collections_scope_aired_change;
-CREATE TRIGGER collections_scope_aired_add AFTER INSERT ON catalog_show_aired BEGIN ` + scope("new.key") + ` END;
-CREATE TRIGGER collections_scope_aired_remove AFTER DELETE ON catalog_show_aired BEGIN ` + scope("old.key") + ` END;
-CREATE TRIGGER collections_scope_aired_change AFTER UPDATE OF aired_at ON catalog_show_aired BEGIN ` + scope("new.key") + ` END;
+		// commit work of the title writes changes catalog_show_aired; the
+		// collections it queues are refreshed on that work's next pass.
+		out.WriteString(`CREATE TRIGGER collections_scope_aired_add AFTER INSERT ON catalog_show_aired BEGIN ` + queueMembers("new.key") + ` END;
+CREATE TRIGGER collections_scope_aired_remove AFTER DELETE ON catalog_show_aired BEGIN ` + queueMembers("old.key") + ` END;
+CREATE TRIGGER collections_scope_aired_change AFTER UPDATE OF aired_at ON catalog_show_aired BEGIN ` + queueMembers("new.key") + ` END;
 `)
 	}
 	return out.String()
 }
 
+// collectionScopeTriggersPostgres installs the scope rows' totals and
+// makes the release projection's collection refresh and fold also refresh
+// the scope rows. Member and title writes keep only queueing
+// (collections_release_member_refresh, collections_release_catalog_refresh);
+// members also queue on a shared flag change, and titles on the flags the
+// scope reads.
 func collectionScopeTriggersPostgres() string {
 	return collectionScopeDeltaPostgres("CREATE", false) + `
 CREATE TRIGGER collections_scope_delta AFTER INSERT OR UPDATE OR DELETE ON collections_scope_projection
@@ -220,18 +229,19 @@ CREATE TRIGGER collections_release_catalog_title AFTER INSERT OR DELETE OR UPDAT
 `
 }
 
-// collectionScopeAiredTriggersPostgres moves version 2's functions to the
-// aired column and follows catalog_show_aired.
+// collectionScopeAiredTriggersPostgres moves the functions to the aired
+// column. A series' airing queues the collections that hold it, for the
+// fold to refresh after the write commits.
 func collectionScopeAiredTriggersPostgres() string {
-	memberRefresh := "id IN (SELECT spec_id FROM collections_members WHERE key=changed_key)"
 	return collectionScopeDeltaPostgres("CREATE OR REPLACE", true) + collectionScopeRefreshPostgres(true) + `
 CREATE FUNCTION collections_scope_aired_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE changed_key BIGINT; locked BIGINT;
+DECLARE changed_key BIGINT;
 BEGIN
  IF TG_OP='DELETE' THEN changed_key:=old.key; ELSE changed_key:=new.key; END IF;
  IF EXISTS(SELECT 1 FROM collections_members WHERE key=changed_key) THEN
-  ` + collectionReleaseLock + `
-  ` + collectionScopeRefresh(memberRefresh, true) + `
+  INSERT INTO collections_release_spec_pending(spec_id,xid)
+   SELECT spec_id,txid_current() FROM collections_members WHERE key=changed_key ON CONFLICT DO NOTHING;
+  PERFORM catalog_queue_commit(current_schema());
  END IF;
  RETURN NULL;
 END $$;
@@ -253,12 +263,12 @@ END $$;
 `
 }
 
+// collectionScopeRefreshPostgres replaces the collection writes' refresh
+// and the fold with ones that refresh the scope rows after the release
+// rows.
 func collectionScopeRefreshPostgres(aired bool) string {
 	both := func(predicate string) string {
 		return collectionReleaseRefresh(predicate) + collectionScopeRefresh(predicate, aired)
-	}
-	memberRefresh := func(key string) string {
-		return "id IN (SELECT spec_id FROM collections_members WHERE key=" + key + ")"
 	}
 	return `
 CREATE OR REPLACE FUNCTION collections_release_spec_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -268,26 +278,7 @@ BEGIN
  IF TG_OP='DELETE' THEN ` + collectionReleaseRemoveSpec + collectionScopeRemove + ` ELSE ` + both("id=new.id") + ` END IF;
  RETURN NULL;
 END $$;
-CREATE OR REPLACE FUNCTION collections_release_member_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE locked BIGINT;
-BEGIN
- ` + collectionReleaseLock + `
- IF TG_OP='DELETE' THEN ` + both("id=old.spec_id") + `
- ELSIF TG_OP='INSERT' THEN ` + both("id=new.spec_id") + `
- ELSE ` + both("id IN (old.spec_id,new.spec_id)") + ` END IF;
- RETURN NULL;
-END $$;
-CREATE OR REPLACE FUNCTION collections_release_catalog_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE changed_key BIGINT; locked BIGINT;
-BEGIN
- IF TG_OP='DELETE' THEN changed_key:=old.key; ELSE changed_key:=new.key; END IF;
- ` + collectionReleaseLock + `
- IF EXISTS(SELECT 1 FROM collections_members WHERE key=changed_key) THEN
-  ` + both(memberRefresh("changed_key")) + `
- END IF;
- RETURN NULL;
-END $$;
-`
+` + collectionReleaseFoldPostgres(both)
 }
 
 // registerCollectionScope installs the scope projection beside the release
@@ -469,15 +460,20 @@ func (c *Catalog) collectionScopeTotal(ctx context.Context, owner int64, typ cor
 	}
 	at := scope.at
 	join := " CROSS JOIN collections_specs s ON s.id=u.spec_id"
+	corrected := `SELECT DISTINCT cm.spec_id FROM collections_members cm WHERE cm.key IN (` + scope.unsettled + `)`
 	if store.DialectOf(c.db) == store.Postgres {
 		join = " JOIN collections_specs s ON s.id=u.spec_id"
+		// A collection whose member or title writes wait for the fold
+		// still has its old scope row: judge it by the witness too.
+		corrected = `SELECT DISTINCT spec_id FROM (SELECT cm.spec_id FROM collections_members cm WHERE cm.key IN (` + scope.unsettled + `)
+			UNION ALL ` + collectionReleasePendingSpecs + `) corrected`
 	}
 	query := `SELECT (SELECT COALESCE(SUM(n),0) FROM collections_scope_totals
 		WHERE owner_user_id IN (0,?) AND browse_type IN (?,'mixed') AND member_type=?)
 	- (SELECT COUNT(*) FROM collections_scope_projection p
 		WHERE p.owner_user_id IN (0,?) AND p.browse_type IN (?,'mixed') AND ` + at + `>?)
 	+ COALESCE((SELECT SUM(CASE WHEN ` + witness + ` THEN 1 ELSE 0 END - CASE WHEN ` + at + `<=? THEN 1 ELSE 0 END)
-		FROM (SELECT DISTINCT cm.spec_id FROM collections_members cm WHERE cm.key IN (` + scope.unsettled + `)) u` + join + `
+		FROM (` + corrected + `) u` + join + `
 		LEFT JOIN collections_scope_projection p ON p.id=s.id
 		WHERE s.owner_user_id IN (0,?) AND s.browse_mode=1 AND s.browse_type IN (?,'mixed')),0)`
 	args := []any{owner, string(typ), scope.memberType, owner, string(typ), now}
@@ -507,6 +503,11 @@ func (c *Catalog) collectionScopeExceptionCandidates(ctx context.Context, owner 
 		UNION ALL SELECT p.id FROM collections_scope_projection p WHERE p.owner_user_id IN (0,?) AND p.browse_type IN (?,'mixed') AND ` + scope.at + ` IS NULL
 		UNION ALL SELECT p.id FROM collections_scope_projection p WHERE p.owner_user_id IN (0,?) AND p.browse_type IN (?,'mixed') AND ` + scope.at + `>?
 		UNION ALL SELECT cm.spec_id FROM collections_members cm WHERE cm.key IN (` + scope.unsettled + `)`
+	if store.DialectOf(c.db) == store.Postgres {
+		// So are the collections whose scope rows wait for the fold.
+		query += `
+		UNION ALL ` + collectionReleasePendingSpecs
+	}
 	args := []any{owner, owner, string(typ), owner, string(typ), now}
 	return query, append(args, scope.unsettledArgs...), true, nil
 }
