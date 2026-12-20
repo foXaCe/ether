@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -81,9 +80,6 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 	budget := s.cfg().Plex.FileCheckTimeoutOrDefault()
 	if frontend.LocalResponse(checkCtx) {
 		budget = min(budget, optionalPlexReadBudget)
-		if pr != nil && !pr.metadataRenderUntil.IsZero() {
-			budget = min(budget, time.Until(pr.metadataRenderUntil))
-		}
 	}
 	ctx, cancel := context.WithTimeout(checkCtx, budget)
 	defer cancel()

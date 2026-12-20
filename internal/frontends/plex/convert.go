@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -1176,16 +1175,6 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			}
 		}
 		pin := s.playIDs.pinned(identityKey, ps != nil || s.trackRestarts.pending(identityKey, s.now()), s.now())
-		if !s.isExpKindKey(t.Key) && singleDetail && !pr.metadataRenderUntil.IsZero() && len(pin.variants) > 0 {
-			// The render budget may only replace a slow menu read with the
-			// menu this client was already issued. Without one, the fallback
-			// would be the client-profile estimate, which presents invented
-			// codecs and channels for a real file (a local file's stored
-			// probe included). The read stays local: no discovery starts.
-			var cancel context.CancelFunc
-			vctx, cancel = context.WithDeadline(vctx, pr.metadataRenderUntil)
-			defer cancel()
-		}
 		var versions []frontend.ReleaseVariant
 		var err error
 		// Queue and batch requests can follow a detail picker. Preserve
@@ -1282,15 +1271,11 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			}
 		}
 		if err != nil {
-			if ctx.Err() == nil && !pr.metadataRenderUntil.IsZero() && errors.Is(err, context.DeadlineExceeded) {
-				versions = pin.variants
-			} else {
-				pr.versionErr = err
-				return nil, "", info
-			}
+			pr.versionErr = err
+			return nil, "", info
 		}
-		// Pinned menus, including a menu reused after a read timeout,
-		// still require the viewer's current permission for release choices.
+		// Pinned menus still require the viewer's current permission for
+		// release choices.
 		if _, ok := source.(frontend.ReleaseChoiceSource); ok && !s.canChooseRelease(pr.User) {
 			versions = slices.DeleteFunc(versions, func(v frontend.ReleaseVariant) bool {
 				return isReleaseChoice(v.ID)
@@ -3035,11 +3020,6 @@ func (s *Server) watchStates(ctx context.Context, pr *Request, keys []frontend.R
 	st, err := reqmemo.Do(ctx, fmt.Sprintf("plex:state:%d:%v", pr.User.ID, keys), func() (map[frontend.RatingKey]frontend.WatchStatus, error) {
 		readCtx, cancel := episodeBrowseReadContext(ctx, pr)
 		defer cancel()
-		if deadline, ok := readCtx.Deadline(); ok && ctx.Value(postPlayProjectionKey{}) == true {
-			var cancelState context.CancelFunc
-			readCtx, cancelState = context.WithTimeout(readCtx, time.Until(deadline)/4)
-			defer cancelState()
-		}
 		// GetMany reads every key in one JSON-bound statement per source.
 		return s.state().GetMany(readCtx, pr.User.ID, keys)
 	})

@@ -45,16 +45,14 @@ func LocalResponse(ctx context.Context) bool {
 	return v
 }
 
-// WithDetailEnrichment limits optional shelves and clips to a short local read.
-// A detail's cold provider allowance belongs to the title itself.
+// WithDetailEnrichment marks a read of optional shelves and clips: it reads
+// local snapshots only, never waits for a provider, and never starts a cold
+// publication (a detail's cold allowance belongs to the title itself).
+// It sets no clock: the read costs the same, and returns the same rows,
+// however long it takes, so a slow read shows up instead of being cut short.
 func WithDetailEnrichment(ctx context.Context) (context.Context, context.CancelFunc) {
-	return WithDetailEnrichmentBudget(ctx, 40*time.Millisecond)
-}
-
-// WithDetailEnrichmentBudget allows a bounded local render after lookup.
-func WithDetailEnrichmentBudget(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
 	ctx = context.WithValue(WithColdDetail(WithLocalResponse(ctx), 0), detailEnrichmentKey{}, true)
-	return context.WithTimeout(ctx, budget)
+	return context.WithCancel(ctx)
 }
 
 // DetailEnrichment reports a best-effort read of optional detail blocks.
@@ -83,7 +81,7 @@ func ReportIncompleteDetailRows(ctx context.Context) {
 	}
 }
 
-// WithDetailRowRead keeps the caller’s snapshot or enrichment deadline.
+// WithDetailRowRead keeps the caller’s snapshot or enrichment context.
 func WithDetailRowRead(ctx context.Context) (context.Context, context.CancelFunc) {
 	if DetailRowSnapshot(ctx) || DetailEnrichment(ctx) {
 		return context.WithCancel(ctx)
