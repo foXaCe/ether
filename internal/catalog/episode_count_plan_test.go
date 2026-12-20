@@ -50,13 +50,18 @@ func TestRestrictedEpisodeCountMatchesChildProbe(t *testing.T) {
 	}
 	// Pinned episodes with unknown dates must survive the series lookup.
 	c.SetPlaybackPins(func(k core.RatingKey) bool { return k == core.EpisodeKey(1, 1, 6) })
-	c.pinVisibility.Store(&pinVisibility{gen: c.pinGen.Load(), at: time.Now(), keys: []int64{int64(core.EpisodeKey(1, 1, 6))}})
+	// The snapshot is keyed by the content generation, which each pass
+	// bumps, so each pass installs it again.
+	pin := func() {
+		c.pinVisibility.Store(&pinVisibility{gen: c.pinGen.Load(), content: c.ContentGeneration(), keys: []int64{int64(core.EpisodeKey(1, 1, 6))}})
+	}
 	policy := core.Filter{MaxContentRating: "TV-14", ExcludeKeywords: []string{"hidden"}}
 	for _, f := range []core.Filter{
 		{Type: core.TypeShow, MaxContentRating: "TV-14", ChildVisibility: &policy},
 		{Type: core.TypeShow, ChildVisibility: &policy, ExcludeKeys: []core.RatingKey{core.EpisodeKey(1, 1, 1)}},
 		{Type: core.TypeShow, ChildVisibility: &policy, IncludeKeys: []core.RatingKey{core.EpisodeKey(1, 1, 1), core.EpisodeKey(1, 1, 3)}},
 	} {
+		pin()
 		where, args, err := c.storedEpisodesProbeWhere(c.viewerPaging(ctx, f))
 		if err != nil {
 			t.Fatal(err)
@@ -68,6 +73,7 @@ func TestRestrictedEpisodeCountMatchesChildProbe(t *testing.T) {
 		for _, off := range []bool{false, true} {
 			c.tier.hintsOff.Store(off)
 			c.writeGen.Add(1)
+			pin()
 			measured, stats := store.WithQueryStats(ctx)
 			got, err := c.CountStoredEpisodes(measured, f)
 			if err != nil || got != want {

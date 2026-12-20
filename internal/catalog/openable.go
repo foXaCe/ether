@@ -34,16 +34,21 @@ func (c *Catalog) HasPlaybackPin(key core.RatingKey) bool {
 // every row, which scanned the catalogue once per show.
 type pinVisibility struct {
 	gen     uint64
-	at      time.Time
+	content uint64
 	keys    []int64
 	shows   []int64
 	seasons [][2]int64
 }
 
+// pinSnapshot is rebuilt only when something it depends on changes. Pins
+// added or removed on any node bump pinGen: the resolver applies other
+// nodes' pin changes through its cluster invalidator and reloads every pin
+// after a bus resync. A pinned title's type, show or season changes only
+// through a catalogue write, which bumps the content generation (also
+// bumped on a bus resync or disconnect).
 func (c *Catalog) pinSnapshot() *pinVisibility {
-	gen := c.pinGen.Load()
-	// The age bound covers pins changed on another cluster node.
-	if p := c.pinVisibility.Load(); p != nil && p.gen == gen && time.Since(p.at) < 30*time.Second {
+	gen, content := c.pinGen.Load(), c.ContentGeneration()
+	if p := c.pinVisibility.Load(); p != nil && p.gen == gen && p.content == content {
 		return p
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -51,10 +56,10 @@ func (c *Catalog) pinSnapshot() *pinVisibility {
 	rows, err := c.db.QueryContext(ctx, `SELECT rp.rating_key, COALESCE(ct.type,''), COALESCE(ct.show_key,0), COALESCE(ct.season,0), COALESCE(ct.adult,0)
 		FROM resolver_pins rp LEFT JOIN catalog_titles ct ON ct.key=rp.rating_key`)
 	if err != nil {
-		return &pinVisibility{gen: gen}
+		return &pinVisibility{gen: gen, content: content}
 	}
 	defer rows.Close()
-	p := &pinVisibility{gen: gen, at: time.Now()}
+	p := &pinVisibility{gen: gen, content: content}
 	shows, seasons := map[int64]bool{}, map[[2]int64]bool{}
 	for rows.Next() {
 		var key, show, season int64
@@ -75,7 +80,7 @@ func (c *Catalog) pinSnapshot() *pinVisibility {
 			}
 		}
 	}
-	if rows.Err() == nil && c.pinGen.Load() == gen {
+	if rows.Err() == nil && c.pinGen.Load() == gen && c.ContentGeneration() == content {
 		c.pinVisibility.Store(p)
 	}
 	return p

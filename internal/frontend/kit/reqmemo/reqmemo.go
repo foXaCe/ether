@@ -10,6 +10,7 @@ package reqmemo
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,17 @@ func PageSnapshot(ctx context.Context) bool {
 type memo struct {
 	mu sync.Mutex
 	m  map[string]entry
+	// loading holds each key's load in flight. Concurrent painters of one
+	// request share it, so a read costs one query whichever goroutine
+	// gets there first.
+	loading map[string]*flight
+}
+
+// flight is one load in progress; done closes once v and err are set.
+type flight struct {
+	done chan struct{}
+	v    any
+	err  error
 }
 
 // With attaches an empty memo to ctx.
@@ -52,7 +64,7 @@ func With(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, memoKey{}, &memo{m: map[string]entry{}})
+	return context.WithValue(ctx, memoKey{}, &memo{m: map[string]entry{}, loading: map[string]*flight{}})
 }
 
 func fromContext(ctx context.Context) *memo {
@@ -97,17 +109,52 @@ func Do[T any](ctx context.Context, key string, load func() (T, error)) (T, erro
 		m.mu.Unlock()
 		return e.v.(T), nil
 	}
+	if f := m.loading[key]; f != nil {
+		m.mu.Unlock()
+		select {
+		case <-f.done:
+			if f.err == nil {
+				return f.v.(T), nil
+			}
+			// A failed load is not shared: this caller tries its own.
+			return load()
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+	}
+	f := &flight{done: make(chan struct{})}
+	m.loading[key] = f
 	m.mu.Unlock()
+	finished := false
+	defer func() {
+		if !finished {
+			// load panicked: release the waiters to load for themselves.
+			f.err = errLoadPanicked
+			m.finish(key, f, nil, false)
+		}
+	}()
 	v, err := load()
-	if err != nil {
-		return v, err
-	}
+	f.v, f.err = v, err
+	finished = true
+	m.finish(key, f, v, err == nil)
+	return v, err
+}
+
+var errLoadPanicked = errors.New("reqmemo: load panicked")
+
+// finish publishes a load's result. A key forgotten while it loaded keeps
+// its flight's waiters but is not remembered.
+func (m *memo) finish(key string, f *flight, v any, ok bool) {
 	m.mu.Lock()
-	if len(m.m) < 16384 {
-		m.m[key] = entry{v: v, at: time.Now()}
+	if m.loading[key] == f {
+		delete(m.loading, key)
+		if ok && len(m.m) < 16384 {
+			m.m[key] = entry{v: v, at: time.Now()}
+		}
 	}
 	m.mu.Unlock()
-	return v, nil
+	close(f.done)
 }
 
 // Snapshot shares an in-flight load and its result across concurrent painters
@@ -143,6 +190,7 @@ func Forget(ctx context.Context, key string) {
 	if m := fromContext(ctx); m != nil {
 		m.mu.Lock()
 		delete(m.m, key)
+		delete(m.loading, key)
 		m.mu.Unlock()
 	}
 }
@@ -154,6 +202,11 @@ func ForgetPrefix(ctx context.Context, prefix string) {
 		for k := range m.m {
 			if strings.HasPrefix(k, prefix) {
 				delete(m.m, k)
+			}
+		}
+		for k := range m.loading {
+			if strings.HasPrefix(k, prefix) {
+				delete(m.loading, k)
 			}
 		}
 		m.mu.Unlock()

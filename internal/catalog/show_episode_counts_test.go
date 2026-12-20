@@ -110,7 +110,7 @@ func TestStoredEpisodeTotalBySeriesMatchesDirectCount(t *testing.T) {
 	futurePin, unknownPin, hiddenPin := core.EpisodeKey(5, 1, 5), core.EpisodeKey(2, 1, 2), core.EpisodeKey(5, 1, 1)
 	c.SetPlaybackPins(func(k core.RatingKey) bool { return k == futurePin || k == unknownPin || k == hiddenPin })
 	c.pinVisibility.Store(&pinVisibility{
-		gen: c.pinGen.Load(), at: time.Now(),
+		gen: c.pinGen.Load(), content: c.ContentGeneration(),
 		keys: []int64{int64(futurePin), int64(unknownPin), int64(hiddenPin)},
 	})
 	cap := core.Filter{MaxContentRating: "TV-MA"}
