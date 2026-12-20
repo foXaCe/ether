@@ -147,12 +147,6 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 	if copies.Load() != 1 {
 		t.Fatalf("in-flight copies=%d", copies.Load())
 	}
-	x.s.visibilityMu.Lock()
-	cached := len(x.s.visibilityCache)
-	x.s.visibilityMu.Unlock()
-	if cached != 0 {
-		t.Fatal("invalidation lost to in-flight cache write")
-	}
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
 		t.Fatal("next call ignored disabled source")
 	}
@@ -201,8 +195,9 @@ func TestDiscoveryMemoRefreshesEvidenceAfterVisibilityInvalidation(t *testing.T)
 	if got := x.s.FilterDiscovery(request, items); len(got) != 0 {
 		t.Errorf("second projection reused stale evidence: %v", got)
 	}
-	if got := x.s.FilterDiscovery(WithDiscoveryMemo(base), items); len(got) != 0 || catalog.calls != 2 {
-		t.Fatalf("fresh request = %v, evidence reads = %d, want cached rejection", got, catalog.calls)
+	// Decisions belong to one request: the next request reads its own.
+	if got := x.s.FilterDiscovery(WithDiscoveryMemo(base), items); len(got) != 0 || catalog.calls != 3 {
+		t.Fatalf("fresh request = %v, evidence reads = %d, want its own read and rejection", got, catalog.calls)
 	}
 }
 

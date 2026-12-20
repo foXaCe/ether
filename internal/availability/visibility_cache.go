@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -13,19 +12,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
-type visibilityEntry struct {
-	at      time.Time
-	visible bool
-}
-
 type visibilityKey struct {
 	policy string
 	title  [sha256.Size]byte
 }
 
-// A short local memo keeps repeated artwork/shelf checks inexpensive while
-// browse/rows/search query availability_gate directly in SQL. Opening a gate
-// clears this memo immediately.
+// A request remembers each set of titles it decided (request_memo.go), so
+// repeated artwork/shelf checks stay inexpensive while browse/rows/search
+// query availability_gate directly in SQL. Opening a gate starts a new
+// revision, which no earlier decision answers.
 func (s *Service) FilterDiscovery(ctx context.Context, items []core.Title) []core.Title {
 	return s.FilterDiscoveryAtRevision(ctx, items, "")
 }
@@ -84,7 +79,6 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 			}
 		}
 	}
-	now := input.now
 	allowed := map[core.RatingKey]bool{}
 	policy := fmt.Sprintf("%s:%s:%+v:%t:%t:%t:%t:%t:%s", input.gatePolicy, input.policy, input.availability, core.PublishedAvailability(ctx), frontend.QuietIdentity(ctx), input.tvFeed, input.catalogDigital, frontend.CalendarArtwork(ctx), gateRevision)
 	noTVFeed := input.usesReleaseDate(core.TypeEpisode)
@@ -104,43 +98,36 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 		keys[t.Key] = visibilityKey{policy: policy, title: sha256.Sum256(raw)}
 		candidates = append(candidates, i)
 	}
-	// The title digest and release-policy checks can be expensive for a
-	// large candidate pool. Only the map lookup needs the service lock.
-	s.visibilityMu.Lock()
-	revision := s.visibilityRevision
-	misses := candidates[:0]
-	for _, i := range candidates {
-		key := items[i].Key
-		if e, ok := s.visibilityCache[keys[key]]; ok && now.Sub(e.at) < 15*time.Second && !now.Before(e.at) {
-			allowed[key] = e.visible
-		} else {
-			misses = append(misses, i)
-		}
-	}
-	s.visibilityMu.Unlock()
-	if len(misses) > 0 {
-		if evidence.memo != nil {
-			// A cached decision and its evidence must use the same generation.
-			evidence.visibilityGeneration = revision
-			ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, evidence)
-		}
-		pending := make([]core.Title, len(misses))
-		for j, i := range misses {
+	if len(candidates) > 0 {
+		s.visibilityMu.Lock()
+		revision := s.visibilityRevision
+		s.visibilityMu.Unlock()
+		pending := make([]core.Title, len(candidates))
+		for j, i := range candidates {
 			pending[j] = items[i]
 		}
-		for _, t := range s.filterDiscovery(ctx, pending, input) {
-			allowed[t.Key] = true
-		}
-		s.visibilityMu.Lock()
-		if ctx.Err() == nil && revision == s.visibilityRevision {
-			if s.visibilityCache == nil || len(s.visibilityCache)+len(pending) > 8192 {
-				s.visibilityCache = map[visibilityKey]visibilityEntry{}
+		decide := func() (map[core.RatingKey]bool, bool) {
+			if evidence.memo != nil {
+				// A cached decision and its evidence must use the same generation.
+				evidence.visibilityGeneration = revision
+				ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, evidence)
 			}
-			for _, t := range pending {
-				s.visibilityCache[keys[t.Key]] = visibilityEntry{now, allowed[t.Key]}
+			decided := make(map[core.RatingKey]bool, len(pending))
+			for _, t := range s.filterDiscovery(ctx, pending, input) {
+				decided[t.Key] = true
 			}
+			// A decision cut short by its context is not shared.
+			return decided, ctx.Err() == nil
 		}
-		s.visibilityMu.Unlock()
+		var decided map[core.RatingKey]bool
+		if memo, ok := discoveryMemoFrom(ctx); ok {
+			decided = memo.visibility(visibilitySet(revision, policy, keys, pending), decide)
+		} else {
+			decided, _ = decide()
+		}
+		for _, t := range pending {
+			allowed[t.Key] = decided[t.Key]
+		}
 	}
 	out := make([]core.Title, 0, len(items))
 	for _, t := range items {
@@ -154,7 +141,6 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 func (s *Service) clearVisibility() {
 	s.visibilityMu.Lock()
 	s.visibilityRevision++
-	s.visibilityCache = nil
 	s.visibilityMu.Unlock()
 }
 
