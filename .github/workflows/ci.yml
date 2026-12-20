@@ -613,7 +613,7 @@ jobs:
             '
 
   postgres:
-    name: PostgreSQL 14 (${{ matrix.shard || matrix.package }})
+    name: PostgreSQL 14 (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
@@ -621,113 +621,40 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [store, cluster, clusterconfig, clusterbus, clusterplayback, state, stats, admin, artwork/service, auth, backup, collections, debrid, experience, favorites, handles/capability, identity, libraries, localmedia, migrate, notinterested, notify, playbackcontinuity, placement, plexwatch, sessions, trackprefs, vault, viewerpolicy, watchlist]
+        # Each shard's go test commands are the postgres lines of
+        # scripts/ci/go-test-shards.txt. "go run ./scripts/ci/testshards"
+        # (the lint job) fails when a package that uses the database runs in
+        # no shard here, or a test of a split package in none.
         include:
-          # Each app shard has its own PostgreSQL service and keeps the
-          # 20-minute package cap. These filters also partition app subpackages.
-          # The candidate migration matrix has two shards of its own below.
-          - package: app
-            shard: app-1
-            run: '^Test[A-F]'
-          - package: app
-            shard: app-2
-            run: '^Test[G-O]'
-            skip: '^TestOnline'
-          # The Prism tests and the candidate migration matrix took the P
-          # shard past its 20-minute cap in run 50509069510 (the matrix alone
-          # ran 12 minutes). Give the matrix two shards of its own.
-          - package: app
-            shard: app-p
-            run: '^TestP'
-            skip: '^TestPrismUpgradeCandidateMigrationFailures$'
-          - package: app
-            shard: app-migrations
-            run: '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]'
-          - package: app
-            shard: app-migrations-2
-            run: '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[n-z]'
-          # The upgrade guardrails seed a library at two scales and replay the
-          # upgrade on each; with them app-3 hit its cap in runs 50495855140
-          # and 50509069510. They run on their own runner, and Q-S on another.
-          - package: app
-            shard: app-upgrade
-            run: '^Test(Upgrade|Online)'
-          - package: app
-            shard: app-3-qs
-            run: '^Test[Q-S]'
-          - package: app
-            shard: app-3
-            run: '^Test[^A-S]'
-            skip: '^TestUpgrade'
-          # Plugin items: the 35k tab search, the shelf guards and the rest
-          # each took about a third of the package (891 s locally); with the
-          # facet walk equivalence test the package hit its cap in run
-          # 50509069510. Subpackages run with the rest.
-          - package: pluginitems
-            shard: pluginitems
-            skip: '^TestShelf|^TestTabSearchScale35k$'
-          - package: pluginitems
-            shard: pluginitems-shelf
-            run: '^TestShelf'
-          - package: pluginitems
-            shard: pluginitems-tab-search
-            run: '^TestTabSearchScale35k$'
-          # Live TV combines real broadcast runs with fresh PostgreSQL schemas
-          # for database fixtures. Give each half its own package budget.
-          # A-L took 1032 s of the cap in run 50543042071.
-          - package: livetv
-            shard: livetv-a-d
-            run: '^(Test[A-D]|Fuzz|Example)'
-          - package: livetv
-            shard: livetv-e-l
-            run: '^Test[E-L]'
-          - package: livetv
-            shard: livetv-m-z
-            run: '^Test[^A-L]'
-          # Playback spends much of the package budget migrating a fresh
-          # PostgreSQL schema per fixture. Keep the 20-minute cap per shard.
-          # A-O hit that cap in run 50543042071 after 19m56s in run
-          # 50531520518; it runs as three shards of similar length.
-          - package: playback
-            shard: playback-a-c
-            run: '^(Test[A-C]|Fuzz|Example)'
-          - package: playback
-            shard: playback-d-f
-            run: '^Test[D-F]'
-          - package: playback
-            shard: playback-g-o
-            run: '^Test[G-O]'
-          - package: playback
-            shard: playback-p-z
-            run: '^Test[^A-O]'
-          # The node-local long-tail index on shared PostgreSQL: a node with no
-          # index yet falls back without errors; each node builds its own.
-          # Include the upcoming-movie browse guards for fractional popularity.
-          - package: catalog
-            run: 'Tail|ClusterNode|^TestUpcomingMoviesOptIn$'
-          # Exercise owner edits and manual titles without the SQLite-only
-          # planner and writer-admission fixtures.
-          - package: catalog
-            shard: catalog-owner-writes
-            run: '^TestManual(TitleIdentityRestores|TitleLockSurvivesProviderRefresh|ShowEpisodeKeysRestore|EpisodeLockSurvivesProviderRefresh)$'
-          # Plex conformance and request-budget fixtures create fresh schemas.
-          # Keep the full suite within the package timeout by splitting it.
-          # A-F took 1125 s and G-P 841 s of the cap in run 50543042071.
-          - package: frontends/plex
-            shard: plex-a-c
-            run: '^(Test[A-C]|Fuzz|Example)'
-          - package: frontends/plex
-            shard: plex-d-f
-            run: '^Test[D-F]'
-          - package: frontends/plex
-            shard: plex-g-l
-            run: '^Test[G-L]'
-          - package: frontends/plex
-            shard: plex-m-p
-            run: '^Test[M-P]'
-          - package: frontends/plex
-            shard: plex-q-z
-            run: '^Test[^A-P]'
+          - shard: app-1
+          - shard: app-2
+          - shard: app-p
+          - shard: app-migrations
+          - shard: app-migrations-2
+          - shard: app-upgrade
+          - shard: app-3-qs
+          - shard: app-3
+          - shard: pluginitems
+          - shard: pluginitems-shelf
+          - shard: pluginitems-tab-search
+          - shard: livetv-a-d
+          - shard: livetv-e-l
+          - shard: livetv-m-z
+          - shard: playback-a-c
+          - shard: playback-d-f
+          - shard: playback-g-o
+          - shard: playback-p-z
+          - shard: plex-a-c
+          - shard: plex-d-f
+          - shard: plex-g-l
+          - shard: plex-m-p
+          - shard: plex-q-z
+          - shard: debrid
+          - shard: sessions-cluster
+          - shard: clusterplayback-collections
+          - shard: identity-experience-localmedia
+          - shard: admin-stats-notify-watchlist
+          - shard: small-stores
     services:
       postgres:
         # PostgreSQL 14 is Ether's minimum supported server version.
@@ -752,29 +679,46 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # Tests that need ffmpeg or the protocol specs skip without them; on
+      # PostgreSQL they run, as they do in the go job.
       - name: Cache pinned ffmpeg
-        if: matrix.package == 'app' || matrix.package == 'frontends/plex'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: dist/ffmpeg/linux-amd64
           key: ffmpeg-linux-amd64-${{ hashFiles('packaging/ffmpeg.lock.json') }}
       - name: Stage pinned ffmpeg/ffprobe
-        if: matrix.package == 'app' || matrix.package == 'frontends/plex'
         run: |
           bash scripts/fetch-ffmpeg.sh linux-amd64
           staged="$GITHUB_WORKSPACE/dist/ffmpeg/linux-amd64"
           "$staged/ffmpeg" -hide_banner -version
           "$staged/ffprobe" -hide_banner -version
           echo "$staged" >> "$GITHUB_PATH"
+      - name: Cache protocol specs
+        id: specs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-specs
+          key: protocol-specs-${{ hashFiles('internal/conform/specs/manifest.json') }}
+      - name: Stage protocol specs
+        shell: bash
+        env:
+          SPECS_CACHE_HIT: ${{ steps.specs.outputs.cache-hit }}
+        run: |
+          if [ "$SPECS_CACHE_HIT" != 'true' ]; then
+            bash internal/conform/specs/fetch.sh .ci-specs
+          fi
+          echo "ETHER_CONFORM_SPECS_DIR=$GITHUB_WORKSPACE/.ci-specs" >> "$GITHUB_ENV"
       - name: Test with PostgreSQL
         env:
           CGO_ENABLED: "0"
           ETHER_TEST_POSTGRES: postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable
-          PACKAGE: ${{ matrix.package }}
-          RUN: ${{ matrix.run }}
-          SKIP: ${{ matrix.skip }}
+          SHARD: ${{ matrix.shard }}
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -count=1 -timeout 20m ${RUN:+-run "$RUN"} ${SKIP:+-skip "$SKIP"} "./internal/$PACKAGE/..."
+        run: |
+          source scripts/ci/checks.sh
+          source scripts/ci/go-test-shards.sh
+          run_go_test_shard postgres "$SHARD"
+          finish_ci_checks
       - name: Summarize test failures
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash

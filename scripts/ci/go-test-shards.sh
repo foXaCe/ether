@@ -1,12 +1,13 @@
 # shellcheck shell=bash
 # Source after checks.sh. run_go_test_shard runs the go test invocations
-# go-test-shards.txt lists for one shard of the Go job.
+# go-test-shards.txt lists for one shard of the go or postgres job.
 
 go_test_shards_table="$(dirname "${BASH_SOURCE[0]}")/go-test-shards.txt"
 
 # run_go_test_shard OS SHARD runs each invocation of SHARD on OS through
-# run_ci_check, with -race on linux. It fails when the table has no such
-# shard, or only a custom one the workflow runs itself.
+# run_ci_check, with -race on linux and -count=1 on postgres (the result
+# depends on the server, which go test's cache does not see). It fails when
+# the table has no such shard, or only a custom one the workflow runs itself.
 run_go_test_shard() {
     local os=$1 shard=$2 line found=0
     local -a rows fields command packages
@@ -29,6 +30,8 @@ run_go_test_shard() {
         command=(go test)
         if [[ $os == linux ]]; then
             command+=(-race)
+        elif [[ $os == postgres ]]; then
+            command+=(-count=1)
         fi
         command+=(-timeout "${fields[2]}")
         if [[ ${fields[4]} != - ]]; then

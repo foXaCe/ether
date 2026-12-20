@@ -1,8 +1,10 @@
-// Command testshards fails when a test of a package the Go job splits by
-// -run and -skip patterns runs in none of its shards.
+// Command testshards fails when a test of a package the Go job or the
+// PostgreSQL job splits by -run and -skip patterns runs in none of its
+// shards, or when a package that uses the database runs in no PostgreSQL
+// shard.
 //
-// It reads scripts/ci/go-test-shards.txt and the Go job's matrix in
-// .github/workflows/ci.yml, from the repository root:
+// It reads scripts/ci/go-test-shards.txt and the matrices of the go and
+// postgres jobs in .github/workflows/ci.yml, from the repository root:
 //
 //	go run ./scripts/ci/testshards
 //
@@ -15,6 +17,10 @@
 // itself. A line that skips some subtests must have another line that runs
 // them. It also fails when a line selects no test at all, or names a shard
 // the matrix does not run.
+//
+// Every package that imports internal/store, in its code or its tests, uses
+// the database; each must run in a postgres shard, so its tests run on
+// PostgreSQL as well as SQLite.
 package main
 
 import (
@@ -42,8 +48,26 @@ const (
 	workflowPath = ".github/workflows/ci.yml"
 )
 
-// runners maps an os of the table to the runner label of the matrix.
-var runners = map[string]string{"linux": "ubuntu-latest", "windows": "windows-latest"}
+// A target is where the table's os column runs its go test commands.
+type target struct {
+	job    string // the ci.yml job whose matrix lists the shard
+	runner string // the go job's matrix os; "" for the postgres job
+	goos   string
+	race   bool // go test -race, which needs cgo
+	cgo    string
+}
+
+// targets maps an os of the table to its job. postgres shards run on Linux
+// without the race detector, with ETHER_TEST_POSTGRES set (ci.yml).
+var targets = map[string]target{
+	"linux":    {job: "go", runner: "ubuntu-latest", goos: "linux", race: true, cgo: "1"},
+	"windows":  {job: "go", runner: "windows-latest", goos: "windows"},
+	"postgres": {job: "postgres", goos: "linux", cgo: "0"},
+}
+
+// databaseOS is the table os whose shards must run every package that uses
+// the database.
+const databaseOS = "postgres"
 
 // pattern is one -run or -skip pattern, split into its slash-separated
 // elements as go test splits it.
@@ -107,7 +131,8 @@ func check() error {
 	}
 	for _, l := range lines {
 		if !matrix[l.os+"/"+l.shard] {
-			problems = append(problems, fmt.Sprintf("%s: the Go job's matrix has no %s / %s entry, so the shard never runs", l, runners[l.os], l.shard))
+			t := targets[l.os]
+			problems = append(problems, fmt.Sprintf("%s: the %s job's matrix has no %s entry, so the shard never runs", l, t.job, strings.TrimPrefix(t.runner+" / "+l.shard, " / ")))
 		}
 	}
 
@@ -171,6 +196,21 @@ func check() error {
 			}
 		}
 	}
+	dbPackages, err := databasePackages()
+	if err != nil {
+		return err
+	}
+	onPostgres := map[string]bool{}
+	for _, l := range byOS[databaseOS] {
+		for _, p := range l.importPaths {
+			onPostgres[p] = true
+		}
+	}
+	for _, pkg := range dbPackages {
+		if !onPostgres[pkg] {
+			problems = append(problems, fmt.Sprintf("%s uses the database (imports internal/store) but runs in no %s shard", pkg, databaseOS))
+		}
+	}
 	for _, l := range lines {
 		if (l.run.set() || l.skip.set()) && selects[l] == 0 {
 			problems = append(problems, fmt.Sprintf("%s: -run %q -skip %q selects no test", l, patternText(l.run), patternText(l.skip)))
@@ -182,7 +222,7 @@ func check() error {
 		}
 		return fmt.Errorf("%d problems with the test shards in %s", len(problems), tablePath)
 	}
-	fmt.Printf("Every one of %d tests of the split packages runs in a shard of %s.\n", checked, tablePath)
+	fmt.Printf("Every one of %d tests of the split packages runs in a shard of %s, and each of the %d packages that use the database runs on %s.\n", checked, tablePath, len(dbPackages), databaseOS)
 	return nil
 }
 
@@ -210,7 +250,7 @@ func readTable(path string) ([]*line, error) {
 			return nil, fmt.Errorf("%s:%d: want 6 fields (os shard timeout packages run skip), got %d", path, number, len(fields))
 		}
 		l := &line{number: number, os: fields[0], shard: fields[1], custom: fields[2] == "custom", packages: strings.Split(fields[3], ",")}
-		if _, ok := runners[l.os]; !ok {
+		if _, ok := targets[l.os]; !ok {
 			return nil, fmt.Errorf("%s:%d: unknown os %q", path, number, l.os)
 		}
 		if !l.custom {
@@ -286,57 +326,89 @@ func splitRegexp(s string) []string {
 	return append(a, s)
 }
 
-// readMatrix returns the os/shard pairs of the Go job's matrix.
+// readMatrix returns the os/shard pairs of the go and postgres jobs'
+// matrices.
 func readMatrix(path string) (map[string]bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	osOf := map[string]string{}
-	for osName, runner := range runners {
-		osOf[runner] = osName
+	for osName, t := range targets {
+		if t.runner != "" {
+			osOf[t.runner] = osName
+		}
 	}
 	pairs := map[string]bool{}
-	inJob, runner := false, ""
+	job, runner := "", ""
 	for _, text := range strings.Split(string(raw), "\n") {
 		trimmed := strings.TrimSpace(text)
 		// A job starts at two spaces of indentation.
 		if strings.HasPrefix(text, "  ") && !strings.HasPrefix(text, "   ") && strings.HasSuffix(trimmed, ":") {
-			inJob = trimmed == "go:"
+			job, runner = strings.TrimSuffix(trimmed, ":"), ""
 			continue
 		}
-		if !inJob {
-			continue
-		}
-		if value, ok := strings.CutPrefix(trimmed, "- os: "); ok {
-			runner = value
-		} else if value, ok := strings.CutPrefix(trimmed, "shard: "); ok && runner != "" {
-			if osName, ok := osOf[runner]; ok {
-				pairs[osName+"/"+value] = true
+		switch job {
+		case "go":
+			if value, ok := strings.CutPrefix(trimmed, "- os: "); ok {
+				runner = value
+			} else if value, ok := strings.CutPrefix(trimmed, "shard: "); ok && runner != "" {
+				if osName, ok := osOf[runner]; ok {
+					pairs[osName+"/"+value] = true
+				}
+				runner = ""
 			}
-			runner = ""
+		case "postgres":
+			if value, ok := strings.CutPrefix(trimmed, "- shard: "); ok {
+				pairs[databaseOS+"/"+value] = true
+			}
 		}
 	}
 	if len(pairs) == 0 {
-		return nil, fmt.Errorf("%s: found no matrix entries in the go job", path)
+		return nil, fmt.Errorf("%s: found no matrix entries in the go and postgres jobs", path)
 	}
 	return pairs, nil
 }
 
 // goEnv selects files as the shards' runners do; the race detector needs cgo.
 func goEnv(osName string) []string {
-	env := append(os.Environ(), "GOOS="+osName, "GOARCH=amd64")
-	if osName == "linux" {
-		env = append(env, "CGO_ENABLED=1")
+	t := targets[osName]
+	env := append(os.Environ(), "GOOS="+t.goos, "GOARCH=amd64")
+	if t.cgo != "" {
+		env = append(env, "CGO_ENABLED="+t.cgo)
 	}
 	return env
 }
 
 func buildTags(osName string) []string {
-	if osName == "linux" {
+	if targets[osName].race {
 		return []string{"-tags", "race"}
 	}
 	return nil
+}
+
+// databasePackages lists the packages that import internal/store in their
+// code or tests, and internal/store itself, as the postgres shards build
+// them.
+func databasePackages() ([]string, error) {
+	module, err := goCommand(databaseOS, "list", "-m")
+	if err != nil {
+		return nil, err
+	}
+	store := strings.TrimSpace(module) + "/internal/store"
+	out, err := goCommand(databaseOS, "list", "-f", `{{.ImportPath}}{{range .Imports}} {{.}}{{end}}{{range .TestImports}} {{.}}{{end}}{{range .XTestImports}} {{.}}{{end}}`, "./...")
+	if err != nil {
+		return nil, err
+	}
+	var pkgs []string
+	for _, text := range strings.Split(out, "\n") {
+		fields := strings.Fields(text)
+		if len(fields) > 0 && (fields[0] == store || slices.Contains(fields[1:], store)) {
+			pkgs = append(pkgs, fields[0])
+		}
+	}
+	slices.Sort(pkgs)
+	return pkgs, nil
 }
 
 // importPaths expands package patterns as go test would on osName.
@@ -388,9 +460,8 @@ func listTests(osName, pkg string) ([]string, error) {
 			}
 		}
 	}
-	if len(names) == 0 {
-		return nil, fmt.Errorf("%s has no tests on %s", pkg, osName)
-	}
+	// A package with no tests (one matched by a pattern such as
+	// ./internal/livetv/...) has nothing to place.
 	slices.Sort(names)
 	return slices.Compact(names), nil
 }
@@ -415,7 +486,7 @@ func goCommand(osName string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return "", errors.Join(fmt.Errorf("go %s (GOOS=%s): %w", strings.Join(args, " "), osName, err), errors.New(stderr.String()))
+		return "", errors.Join(fmt.Errorf("go %s (%s): %w", strings.Join(args, " "), osName, err), errors.New(stderr.String()))
 	}
 	return stdout.String(), nil
 }

@@ -1,21 +1,24 @@
-# The go test invocations of the Go job's split test shards (ci.yml).
+# The go test invocations of the Go job's split test shards and of every
+# shard of the PostgreSQL job (ci.yml).
 #
 # One invocation per line, six whitespace-separated fields:
 #
 #   os  shard  timeout  packages  run  skip
 #
-# os is linux (go test -race) or windows (no race detector). packages is a
-# comma-separated list of package patterns. run and skip are go test's -run
+# os is linux (go test -race), windows (no race detector) or postgres (the
+# postgres job: Linux, no race detector, ETHER_TEST_POSTGRES set). packages
+# is a comma-separated list of package patterns. run and skip are go test's -run
 # and -skip patterns, or - for none; they hold no spaces. A shard may have
 # several lines; each runs as its own go test command. A timeout of custom
 # marks a shard the workflow runs itself, listed here so the coverage check
 # knows what it runs.
 #
-# Every shard here needs a matching os/shard entry in the Go job's matrix.
+# Every shard here needs a matching entry in its job's matrix.
 # "go run ./scripts/ci/testshards" (the lint job) fails when a test of a
-# package split here runs in no shard. To split a test by its subtests, keep
-# one line that runs the whole test and skips only the subtests the other
-# lines run, so a new subtest still lands somewhere.
+# package split here runs in no shard, or when a package that imports
+# internal/store runs in no postgres shard. To split a test by its
+# subtests, keep one line that runs the whole test and skips only the
+# subtests the other lines run, so a new subtest still lands somewhere.
 #
 # Go's -race shards keep each go test under 20 minutes on hosted runners;
 # the notes give the run that made each split necessary.
@@ -150,3 +153,51 @@ windows  app-q-z                            25m      ./internal/app/...         
 windows  transcode-playback                 25m      ./internal/transcode/...,./internal/playback/...  -  -
 windows  app-migrations                     25m      ./internal/app                 ^TestPrismUpgradeCandidateMigrationFailures$  -
 windows  app-upgrade                        25m      ./internal/app                 ^Test(Upgrade|Online)  -
+
+# PostgreSQL. Every package that uses the database runs here as well as on
+# SQLite. Each test gets a database copied from a template its test binary
+# migrated once (store.OpenTestPostgres); before that a fresh migration per
+# fixture was most of these shards' time. The splits below were sized when
+# it still was (run 50558006478, seconds of its test step), so they hold
+# with room to spare.
+postgres app-1                              20m      ./internal/app/...             ^(Test[A-F]|Fuzz|Example)  -
+postgres app-2                              20m      ./internal/app/...             ^Test[G-O]  ^TestOnline
+postgres app-p                              20m      ./internal/app/...             ^TestP      ^TestPrismUpgradeCandidateMigrationFailures$
+# The candidate migration matrix ran 12 minutes in run 50509069510.
+postgres app-migrations                     20m      ./internal/app/...             ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]  -
+postgres app-migrations-2                   20m      ./internal/app/...             ^TestPrismUpgradeCandidateMigrationFailures$  ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]
+# The upgrade guardrails seed a library at two scales and replay the
+# upgrade on each (app-3 hit its cap in runs 50495855140 and 50509069510).
+postgres app-upgrade                        20m      ./internal/app/...             ^Test(Upgrade|Online)  -
+postgres app-3-qs                           20m      ./internal/app/...             ^Test[Q-S]  -
+postgres app-3                              20m      ./internal/app/...             ^Test[^A-S]  ^TestUpgrade
+# Plugin items: the 35k tab search and the shelf guards each took about a
+# third of the package (891 s locally).
+postgres pluginitems                        20m      ./internal/pluginitems/...     -           ^TestShelf|^TestTabSearchScale35k$
+postgres pluginitems-shelf                  20m      ./internal/pluginitems/...     ^TestShelf  -
+postgres pluginitems-tab-search             20m      ./internal/pluginitems/...     ^TestTabSearchScale35k$  -
+# Live TV runs real broadcasts beside its database fixtures; A-L took
+# 1032 s in run 50543042071.
+postgres livetv-a-d                         20m      ./internal/livetv/...          ^(Test[A-D]|Fuzz|Example)  -
+postgres livetv-e-l                         20m      ./internal/livetv/...          ^Test[E-L]  -
+postgres livetv-m-z                         20m      ./internal/livetv/...          ^Test[^A-L]  -
+# Playback: A-O hit the cap in run 50543042071 (fresh schema per fixture).
+postgres playback-a-c                       20m      ./internal/playback/...        ^(Test[A-C]|Fuzz|Example)  -
+postgres playback-d-f                       20m      ./internal/playback/...        ^Test[D-F]  -
+postgres playback-g-o                       20m      ./internal/playback/...        ^Test[G-O]  -
+postgres playback-p-z                       20m      ./internal/playback/...        ^Test[^A-O]  -
+# Plex conformance and request-budget fixtures: A-F took 1125 s and G-P
+# 841 s in run 50543042071.
+postgres plex-a-c                           20m      ./internal/frontends/plex/...  ^(Test[A-C]|Fuzz|Example)  -
+postgres plex-d-f                           20m      ./internal/frontends/plex/...  ^Test[D-F]  -
+postgres plex-g-l                           20m      ./internal/frontends/plex/...  ^Test[G-L]  -
+postgres plex-m-p                           20m      ./internal/frontends/plex/...  ^Test[M-P]  -
+postgres plex-q-z                           20m      ./internal/frontends/plex/...  ^Test[^A-P]  -
+# The packages that had a runner each, grouped by their test step in run
+# 50558006478: no group summed past 1010 s even run one after another.
+postgres debrid                             20m      ./internal/debrid/...          -           -
+postgres sessions-cluster                   20m      ./internal/sessions/...,./internal/store/...,./internal/cluster/...,./internal/clusterbus/...,./internal/clusterconfig/...,./internal/migrate/...  -  -
+postgres clusterplayback-collections        20m      ./internal/clusterplayback/...,./internal/collections/...  -  -
+postgres identity-experience-localmedia     20m      ./internal/identity/...,./internal/experience/...,./internal/localmedia/...  -  -
+postgres admin-stats-notify-watchlist       20m      ./internal/admin/...,./internal/stats/...,./internal/notify/...,./internal/watchlist/...  -  -
+postgres small-stores                       20m      ./internal/vault/...,./internal/backup/...,./internal/state/...,./internal/artwork/service/...,./internal/viewerpolicy/...,./internal/handles/capability/...,./internal/auth/...,./internal/favorites/...,./internal/libraries/...,./internal/notinterested/...,./internal/placement/...,./internal/playbackcontinuity/...,./internal/trackprefs/...,./internal/plexwatch/...  -  -
