@@ -1615,7 +1615,9 @@ func (s *Service) reindexKindOneChunkLocked(ctx context.Context, isPG, hasFieldT
 	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return 0, cursor, false, false, err
 	}
-	s.invalidateKindCache(pluginID, kindKey, fallbackLibID)
+	// A chunk rewrites item fields, search text and tallies under the
+	// declaration it was planned with; the kind row it leaves is the one
+	// cached, so the cache stays.
 	s.noteWrite()
 	s.syncGen.Add(1)
 	return n, next, done, true, nil
