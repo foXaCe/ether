@@ -255,6 +255,7 @@ type Catalog struct {
 	networkPresenceMemo   networkPresenceCache
 	playbackPins          atomic.Pointer[func(core.RatingKey) bool]
 	pinVisibility         atomic.Pointer[pinVisibility]
+	pinLoadMu             sync.Mutex // one pin snapshot read at a time
 	pinGen                atomic.Uint64
 	catalogueSourceLoader func(context.Context, []string) error
 	// animeTitleIDs maps an anime database id pasted into search to its

@@ -51,6 +51,14 @@ func (c *Catalog) pinSnapshot() *pinVisibility {
 	if p := c.pinVisibility.Load(); p != nil && p.gen == gen && p.content == content {
 		return p
 	}
+	// Painters that miss together (a page's facets load in parallel) share
+	// one read: the rest wait for it and take its snapshot.
+	c.pinLoadMu.Lock()
+	defer c.pinLoadMu.Unlock()
+	gen, content = c.pinGen.Load(), c.ContentGeneration()
+	if p := c.pinVisibility.Load(); p != nil && p.gen == gen && p.content == content {
+		return p
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	rows, err := c.db.QueryContext(ctx, `SELECT rp.rating_key, COALESCE(ct.type,''), COALESCE(ct.show_key,0), COALESCE(ct.season,0), COALESCE(ct.adult,0)
