@@ -497,6 +497,7 @@ type cachedStoredTitle struct {
 
 type cachedCount struct {
 	total   int
+	exact   bool // a bounded listing count that is nevertheless exact
 	gen     uint64
 	minute  int64
 	counted time.Time // when the count ran; zero for a synchronous count

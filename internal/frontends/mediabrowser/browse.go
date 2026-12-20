@@ -1799,9 +1799,10 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// Recursive watch-state episode pages count only when requested.
+	// Watch-state episode totals are exact: played counts follow the
+	// viewer's watch rows and unplayed ones the maintained episode counts.
 	countOnly := q.Limit == 0
-	q.NoTotal = !queryBool(r, "EnableTotalRecordCount", !watchEpisodes)
+	q.NoTotal = !queryBool(r, "EnableTotalRecordCount", true)
 	if countOnly && q.NoTotal {
 		count := false
 		i.pageWithCount(w, r, v, frontend.Page{}, q.Offset, 0, "", &count)

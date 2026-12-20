@@ -91,9 +91,8 @@ func (c *Catalog) CountPlayedEpisodes(ctx context.Context, show core.Filter, use
 	}
 	var total int
 	a := append([]any{userID}, args...)
-	if core.BoundedItemTotals(ctx) {
-		return countItemMatches(ctx, c.metadataReader(ctx), c.playedEpisodesFrom()+where, a)
-	}
+	// The viewer's played rows drive the count, so it is exact at any
+	// library size, for client listings too.
 	err = store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*)`+c.playedEpisodesFrom()+where, a, &total)
 	return total, err
 }
