@@ -8,14 +8,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"golang.org/x/sync/singleflight"
 )
 
 // redactedSecret is what the owner API shows in place of a stored secret.
@@ -675,10 +673,18 @@ type authCache struct {
 	mu  sync.Mutex
 	gen uint64
 	m   map[string]authEntry
-	// loads shares one source read among callers that miss together (a
-	// listing and the viewer availability check it starts), keyed by source
-	// and generation so a read from before a mutation is never joined.
-	loads singleflight.Group
+	// loading coalesces concurrent misses for one source: a request and a
+	// background check that find the same entry expired read it once.
+	loading map[string]*sourceLoad
+}
+
+// sourceLoad is one in-flight read of a source. Readers that arrive while it
+// runs, in the same cache generation, wait for it instead of reading again.
+type sourceLoad struct {
+	gen   uint64
+	done  chan struct{}
+	entry authEntry
+	err   error
 }
 
 type authEntry struct {
@@ -712,21 +718,6 @@ func (s *Service) forgetSourceAuth(id string) {
 	delete(c.m, id)
 	c.mu.Unlock()
 	s.bumpHealthRevision()
-}
-
-// ExpireSourceCache expires every cached source's settings, as the TTL
-// would, so the next read of each source loads it from the database.
-func (s *Service) ExpireSourceCache() {
-	if s == nil {
-		return
-	}
-	c := &s.authCache
-	c.mu.Lock()
-	for id, e := range c.m {
-		e.at = time.Time{}
-		c.m[id] = e
-	}
-	c.mu.Unlock()
 }
 
 func (s *Service) setSourceEntry(id string, e authEntry) {
@@ -791,51 +782,73 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 		return entry, nil
 	}
 	c := &s.authCache
+	joined := false
 	c.mu.Lock()
-	e, ok := c.m[id]
-	gen := c.gen
-	c.mu.Unlock()
-	if ok && s.o.Now().Sub(e.at) < authCacheTTL {
-		if e.disabled {
-			return authEntry{}, core.ErrNotAvailable
+	for {
+		e, ok := c.m[id]
+		if ok && s.o.Now().Sub(e.at) < authCacheTTL {
+			c.mu.Unlock()
+			return enabledSourceEntry(e)
 		}
-		return e, nil
+		load := c.loading[id]
+		if load == nil || load.gen != c.gen || joined {
+			break
+		}
+		// Join the read already under way. If it fails (its caller's
+		// context ended, say), make our own attempt rather than share
+		// an error that was never ours.
+		c.mu.Unlock()
+		select {
+		case <-load.done:
+		case <-ctx.Done():
+			return authEntry{}, ctx.Err()
+		}
+		if load.err == nil {
+			return enabledSourceEntry(load.entry)
+		}
+		joined = true
+		c.mu.Lock()
 	}
-	e, err := s.loadSourceEntry(ctx, id, gen)
+	gen := c.gen
+	load := &sourceLoad{gen: gen, done: make(chan struct{})}
+	if !joined {
+		if c.loading == nil {
+			c.loading = map[string]*sourceLoad{}
+		}
+		c.loading[id] = load
+	}
+	c.mu.Unlock()
+	load.entry, load.err = s.loadSourceEntry(ctx, id, gen)
+	if !joined {
+		c.mu.Lock()
+		if c.loading[id] == load {
+			delete(c.loading, id)
+		}
+		c.mu.Unlock()
+	}
+	close(load.done)
+	if load.err != nil {
+		return authEntry{}, load.err
+	}
+	return enabledSourceEntry(load.entry)
+}
+
+func (s *Service) loadSourceEntry(ctx context.Context, id string, gen uint64) (authEntry, error) {
+	src, err := s.storedSourceByID(ctx, id)
+	if errors.Is(err, core.ErrNotFound) {
+		src, err = Source{}, nil
+	}
 	if err != nil {
 		return authEntry{}, err
 	}
+	return s.cacheSourceEntry(id, gen, authEntryFromSource(src, s.o.Now())), nil
+}
+
+func enabledSourceEntry(e authEntry) (authEntry, error) {
 	if e.disabled {
 		return authEntry{}, core.ErrNotAvailable
 	}
 	return e, nil
-}
-
-// loadSourceEntry reads one source's settings into the cache. Callers that
-// miss at the same time share one read; one whose own context is still live
-// reads again if the shared read was cancelled.
-func (s *Service) loadSourceEntry(ctx context.Context, id string, gen uint64) (authEntry, error) {
-	load := func(ctx context.Context) (authEntry, error) {
-		src, err := s.storedSourceByID(ctx, id)
-		if errors.Is(err, core.ErrNotFound) {
-			src, err = Source{}, nil
-		}
-		if err != nil {
-			return authEntry{}, err
-		}
-		return s.cacheSourceEntry(id, gen, authEntryFromSource(src, s.o.Now())), nil
-	}
-	ch := s.authCache.loads.DoChan(id+"\x00"+strconv.FormatUint(gen, 10), func() (any, error) { return load(ctx) })
-	select {
-	case r := <-ch:
-		if r.Err != nil && ctx.Err() == nil && (errors.Is(r.Err, context.Canceled) || errors.Is(r.Err, context.DeadlineExceeded)) {
-			return load(ctx)
-		}
-		e, _ := r.Val.(authEntry)
-		return e, r.Err
-	case <-ctx.Done():
-		return authEntry{}, ctx.Err()
-	}
 }
 
 // cacheSourceEntry is shared by the individual and bulk source loaders.
@@ -882,4 +895,19 @@ func (s *Service) upstreamHeaders(ctx context.Context, c Channel, input StreamSo
 		h.Set(k, v)
 	}
 	return h, nil
+}
+
+// ExpireSourceCache expires every cached source's settings, as the TTL
+// would, so the next read of each source loads it from the database.
+func (s *Service) ExpireSourceCache() {
+	if s == nil {
+		return
+	}
+	c := &s.authCache
+	c.mu.Lock()
+	for id, e := range c.m {
+		e.at = time.Time{}
+		c.m[id] = e
+	}
+	c.mu.Unlock()
 }
