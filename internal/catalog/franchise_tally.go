@@ -1,10 +1,12 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -829,35 +831,58 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 			return nil, 0, err
 		}
 	}
-	if limit <= 0 || exactTotal && offset >= total {
-		return nil, total, nil
+	// The page and its visible member counts are one statement, and it runs
+	// even when the page is empty, so a request's statements do not depend on
+	// whether earlier rows filled the page.
+	if limit < 0 || exactTotal && offset >= total {
+		limit = 0
 	}
+	// The member count in the select list binds before the page's scope.
+	pageWhere, pageArgs := where, append(append([]any(nil), args...), args...)
 	if afterID > 0 {
-		where += ` AND (f.member_count < ? OR (f.member_count = ? AND f.collection_id > ?))`
-		args = append(args, afterCount, afterCount, afterID)
+		pageWhere += ` AND (f.member_count < ? OR (f.member_count = ? AND f.collection_id > ?))`
+		pageArgs = append(pageArgs, afterCount, afterCount, afterID)
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT f.collection_id,COALESCE(NULLIF(f.name,''),cc.name,''),
-		f.member_count,COALESCE(cc.poster,''),COALESCE(cc.backdrop,''),COALESCE(cc.summary,'')
-		FROM catalog_franchises f LEFT JOIN catalog_collections cc ON cc.tmdb_id=f.collection_id`+where+
-		` ORDER BY f.member_count DESC,f.collection_id ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	pageArgs = append(pageArgs, limit, max(offset, 0))
+	rows, err := c.db.QueryContext(ctx, `SELECT page.collection_id,page.name,page.member_count,page.poster,page.backdrop,page.summary,
+		(SELECT COUNT(*) FROM catalog_titles t`+c.indexedBy("catalog_franchise_member_order")+`
+			WHERE t.collection_id>0 AND t.collection_id=page.collection_id AND `+memberWhere+`)
+		FROM (SELECT f.collection_id,COALESCE(NULLIF(f.name,''),cc.name,'') AS name,f.member_count,
+			COALESCE(cc.poster,'') AS poster,COALESCE(cc.backdrop,'') AS backdrop,COALESCE(cc.summary,'') AS summary
+			FROM catalog_franchises f LEFT JOIN catalog_collections cc ON cc.tmdb_id=f.collection_id`+pageWhere+
+		` ORDER BY f.member_count DESC,f.collection_id ASC LIMIT ? OFFSET ?) page`, pageArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	page, err := scanFranchiseRows(rows)
-	rows.Close()
-	if err != nil {
+	defer rows.Close()
+	type ranked struct {
+		col     core.Collection
+		members int
+	}
+	var ranks []ranked
+	for rows.Next() {
+		var id int64
+		var name, poster, backdrop, summary string
+		var members, visible int
+		if err := rows.Scan(&id, &name, &members, &poster, &backdrop, &summary, &visible); err != nil {
+			return nil, 0, err
+		}
+		if name == "" {
+			name = fmt.Sprintf("Collection %d", id)
+		}
+		ranks = append(ranks, ranked{members: members, col: core.Collection{Key: core.CollectionKey(id), Title: name,
+			Summary: summary, Kind: "franchise", Type: core.TypeMovie, PosterPath: poster, BackdropPath: backdrop, ChildCount: visible}})
+	}
+	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	ids := make([]int, 0, len(page))
-	for _, col := range page {
-		ids = append(ids, int(col.Key.TMDB()))
-	}
-	counts, err := c.FranchiseVisibleCounts(ctx, f, ids)
-	if err != nil {
-		return nil, 0, err
-	}
-	for i := range page {
-		page[i].ChildCount = counts[ids[i]]
+	// The outer select keeps the page's order, but no engine promises it.
+	slices.SortFunc(ranks, func(a, b ranked) int {
+		return cmp.Or(cmp.Compare(b.members, a.members), cmp.Compare(a.col.Key.TMDB(), b.col.Key.TMDB()))
+	})
+	page := make([]core.Collection, 0, len(ranks))
+	for _, r := range ranks {
+		page = append(page, r.col)
 	}
 	if !exactTotal {
 		total = offset + len(page)
